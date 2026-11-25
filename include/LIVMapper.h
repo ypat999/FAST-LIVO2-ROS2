@@ -95,6 +95,11 @@ public:
 
   bool lidar_map_inited = false, pcd_save_en = false, img_save_en = false, pub_effect_point_en = false, pose_output_en = false, ros_driver_fix_en = false, hilti_en = false;
   int img_save_interval = 1, pcd_save_interval = -1, pcd_save_type = 0;
+  /// 视觉稀疏地图滚动窗口（秒）。<=0 关闭（官方行为：地图点永久保留）。
+  /// 每个 VisualPoint 都持有建点那一帧的整幅图像金字塔（1600x1200 约 7.6 MB），
+  /// 旧点不删则旧金字塔一直存活，内存随序列线性增长（实测约 50 MB/s）。
+  double visual_map_window_sec = 0.0;
+
   int pub_scan_num = 1;
 
   StatesGroup imu_propagate, latest_ekf_state;

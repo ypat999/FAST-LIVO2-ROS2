@@ -65,6 +65,8 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
   this->node->declare_parameter<bool>("vio.inverse_composition_en", false);
   this->node->declare_parameter<int>("vio.max_iterations", 5);
   this->node->declare_parameter<int>("vio.img_point_cov", 100);
+  this->node->declare_parameter<double>("vio.visual_map_window_sec", 0.0);
+
   this->node->declare_parameter<bool>("vio.raycast_en", false);
   this->node->declare_parameter<bool>("vio.exposure_estimate_en", true);
   this->node->declare_parameter<double>("vio.inv_expo_cov", 0.1);
@@ -140,6 +142,8 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
   this->node->get_parameter("vio.inverse_composition_en", inverse_composition_en);
   this->node->get_parameter("vio.max_iterations", max_iterations);
   this->node->get_parameter("vio.img_point_cov", IMG_POINT_COV);
+  this->node->get_parameter("vio.visual_map_window_sec", visual_map_window_sec);
+
   this->node->get_parameter("vio.raycast_en", raycast_en);
   this->node->get_parameter("vio.exposure_estimate_en", exposure_estimate_en);
   this->node->get_parameter("vio.inv_expo_cov", inv_expo_cov);
@@ -1583,6 +1587,18 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
       fout_lidar_pos << std::fixed << std::setprecision(6);
       fout_lidar_pos <<  LidarMeasures.measures.back().lio_time << " " << _state.pos_end[0] << " " << _state.pos_end[1] << " " << _state.pos_end[2] << " " << q.x() << " " << q.y() << " " << q.z()
           << " " << q.w() << " " << endl;
+    }
+  }
+
+  // 视觉地图滚动窗口：只保留最近 visual_map_window_sec 秒的视觉地图点，
+  // 从而释放旧帧的图像金字塔（官方默认不裁剪，长序列会 OOM）。
+  if (slam_mode_ == LIVO && img_en && visual_map_window_sec > 0)
+  {
+    static int prune_scan_cnt = 0;
+    if (++prune_scan_cnt >= 100)
+    {
+      prune_scan_cnt = 0;
+      vio_manager->pruneVisualMap(update_time - visual_map_window_sec);
     }
   }
   if (img_save_en && LidarMeasures.lio_vio_flg == VIO)

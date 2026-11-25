@@ -110,6 +110,18 @@ find_package(Eigen3 REQUIRED)
 find_package(PCL REQUIRED)
 find_package(OpenCV REQUIRED)
 find_package(Sophus REQUIRED)
+# SophusConfig.cmake 只导出 imported target Sophus::Sophus，不设 Sophus_INCLUDE_DIRS，
+# 这里显式取一次，否则 flags.make 里没有 sophus/ 头路径（sophus/se3.hpp 找不到）。
+# SophusConfig.cmake 只导出 imported target Sophus::Sophus，不设 Sophus_INCLUDE_DIRS，
+# 导致 flags.make 里没有 sophus/ 头路径（sophus/se3.hpp 找不到）。这里显式兜底。
+get_target_property(Sophus_INCLUDE_DIRS Sophus::Sophus INTERFACE_INCLUDE_DIRECTORIES)
+if(NOT Sophus_INCLUDE_DIRS)
+  # Sophus_DIR 形如 <prefix>/share/sophus/cmake
+  get_filename_component(_sophus_prefix "${Sophus_DIR}/../../.." ABSOLUTE)
+  set(Sophus_INCLUDE_DIRS "${_sophus_prefix}/include")
+  message(WARNING "Sophus_INCLUDE_DIRS 回退为 ${Sophus_INCLUDE_DIRS}")
+endif()
+
 find_package(Boost REQUIRED COMPONENTS thread)
 find_package(fmt REQUIRED)
 
