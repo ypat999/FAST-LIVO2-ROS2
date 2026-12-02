@@ -100,6 +100,20 @@ public:
   /// 旧点不删则旧金字塔一直存活，内存随序列线性增长（实测约 50 MB/s）。
   double visual_map_window_sec = 0.0;
 
+  /// 坏帧护栏（对齐 Super-LIO Guard 判据）：数据断档（雷达帧头间隔过大）或
+  /// IMU 欠载（包窗口首/尾 IMU 缺口过大）的包不参与 EKF 观测与建图，只让
+  /// IMU 预传播推进，避免 scan-to-map 错误跳变污染状态与地图（实测坏帧
+  /// 配准一次跳 1~3.7 m 且不可恢复）。
+  bool guard_en_ = true;
+  double guard_frame_gap_max_ = 0.2;   // 雷达帧头间隔上限（s）
+  double guard_imu_cover_max_ = 0.03;  // 包窗口首/尾 IMU 缺口上限（s）
+  int guard_max_consecutive_ = 9;      // 连续跳过安全阀：强制放行一帧防纯 IMU 漂移
+  double guard_cur_lidar_hdr_ = -1.0;  // 本包包含的最近雷达帧头时间（sync_packages 内更新）
+  double guard_prev_lidar_hdr_ = -1.0; // 上一个 LIO 包的最近雷达帧头时间
+  int guard_consec_skip_ = 0;
+  long guard_skip_total_ = 0;
+  long guard_frame_num_ = 0;
+
   int pub_scan_num = 1;
 
   StatesGroup imu_propagate, latest_ekf_state;

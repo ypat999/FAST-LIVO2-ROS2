@@ -191,6 +191,10 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
   this->node->get_parameter("pcd_save.pcd_save_en", pcd_save_en);
   this->node->get_parameter("pcd_save.colmap_output_en", colmap_output_en);
   this->node->get_parameter("pcd_save.filter_size_pcd", filter_size_pcd);
+  // 此前只 declare 未 get，导致 image_save.* 永远取默认值（img_save_en=false），
+  // 配置里打开也不会写 PNG；这里补齐读取。
+  this->node->get_parameter("image_save.img_save_en", img_save_en);
+  this->node->get_parameter("image_save.interval", img_save_interval);
   this->node->get_parameter("extrin_calib.extrinsic_T", extrinT);
   this->node->get_parameter("extrin_calib.extrinsic_R", extrinR);
   this->node->get_parameter("extrin_calib.Pcl", cameraextrinT);
@@ -787,11 +791,52 @@ void LIVMapper::run(rclcpp::Node::SharedPtr &node)
     }
     handleFirstFrame();
 
+    // ---- 坏帧护栏 ----
+    // 判据对齐 Super-LIO Guard（frame_gap_guard_en / frame_gap_max=0.2 /
+    // imu_cover_max=0.03 / max_consecutive=9）。窗口时间在 processImu 内会被
+    // 改写（meas.last_lio_update_time = prop_end_time），必须先取窗再传播。
+    // 跳过的包只丢 EKF 观测与建图，IMU 预传播照常推进（时间簿记不变）。
+    ++guard_frame_num_;
+    const EKF_STATE guard_flg = LidarMeasures.lio_vio_flg;
+    double guard_imu_head_gap = 1e9, guard_imu_tail_gap = 1e9;
+    if (guard_en_ && guard_flg == LIO && !LidarMeasures.measures.empty()) {
+      const MeasureGroup &g = LidarMeasures.measures.back();
+      const double win_beg = LidarMeasures.last_lio_update_time;
+      if (!g.imu.empty()) {
+        guard_imu_head_gap = stamp2Sec(g.imu.front()->header.stamp) - win_beg;
+        guard_imu_tail_gap = g.lio_time - stamp2Sec(g.imu.back()->header.stamp);
+      }
+    }
     processImu();
-
-    // if (!p_imu->imu_time_init) continue;
-
-    stateEstimationAndMapping();
+    bool guard_pass = true;
+    if (guard_en_ && guard_flg == LIO) {
+      const double lidar_gap = (guard_prev_lidar_hdr_ < 0.0 || guard_cur_lidar_hdr_ < 0.0)
+          ? 0.0 : (guard_cur_lidar_hdr_ - guard_prev_lidar_hdr_);
+      guard_prev_lidar_hdr_ = guard_cur_lidar_hdr_;
+      if (guard_cur_lidar_hdr_ >= 0.0 &&
+          (lidar_gap > guard_frame_gap_max_ || guard_imu_head_gap > guard_imu_cover_max_ ||
+           guard_imu_tail_gap > guard_imu_cover_max_)) {
+        ++guard_consec_skip_;
+        ++guard_skip_total_;
+        guard_pass = false;
+        if (guard_max_consecutive_ > 0 && guard_consec_skip_ >= guard_max_consecutive_) {
+          // 安全阀：连续跳过过多时强制放行，避免雷达频率低于阈值时永久跳过。
+          guard_pass = true;
+          guard_consec_skip_ = 0;
+          RCLCPP_WARN(this->node->get_logger(),
+                      "[Guard] safety valve: forced pass after %d consecutive skips, total_skipped=%ld",
+                      guard_max_consecutive_, guard_skip_total_);
+        } else if (guard_consec_skip_ == 1 || guard_skip_total_ % 20 == 0) {
+          RCLCPP_WARN(this->node->get_logger(),
+                      "[Guard] skip untrusted frame: lidar_gap=%.1f ms, imu_head_gap=%.1f ms, imu_tail_gap=%.1f ms, consec=%d, total_skipped=%ld",
+                      lidar_gap * 1000.0, guard_imu_head_gap * 1000.0,
+                      guard_imu_tail_gap * 1000.0, guard_consec_skip_, guard_skip_total_);
+        }
+      } else {
+        guard_consec_skip_ = 0;
+      }
+    }
+    if (guard_pass) stateEstimationAndMapping();
   }
   savePCD();
 }
@@ -1205,6 +1250,7 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
 
       meas.lidar_frame_beg_time = lid_header_time_buffer.front();                                                // generate lidar_frame_beg_time
       meas.lidar_frame_end_time = meas.lidar_frame_beg_time + meas.lidar->points.back().curvature / double(1000); // calc lidar scan end time
+      guard_cur_lidar_hdr_ = meas.lidar_frame_beg_time; // 坏帧护栏：记录本包最近雷达帧头
       meas.pcl_proc_cur = meas.lidar;
       lidar_pushed = true;                                                                                       // flag
     }
@@ -1328,6 +1374,7 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
         if (lid_header_time_buffer.front() > img_capture_time) break;
         auto pcl(lid_raw_data_buffer.front()->points);
         double frame_header_time(lid_header_time_buffer.front());
+        guard_cur_lidar_hdr_ = frame_header_time; // 坏帧护栏：最后一次覆盖即本包最近雷达帧头
         float max_offs_time_ms = (m.lio_time - frame_header_time) * 1000.0f;
 
         for (int i = 0; i < pcl.size(); i++)
@@ -1410,7 +1457,8 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
       meas.lidar = lid_raw_data_buffer.front(); // push the first lidar topic
       meas.lidar_frame_beg_time = lid_header_time_buffer.front(); // generate lidar_beg_time
       meas.lidar_frame_end_time  = meas.lidar_frame_beg_time + meas.lidar->points.back().curvature / double(1000); // calc lidar scan end time
-      lidar_pushed = true;             
+      guard_cur_lidar_hdr_ = meas.lidar_frame_beg_time; // 坏帧护栏：记录本包最近雷达帧头
+      lidar_pushed = true;
     }
     struct MeasureGroup m; // standard method to keep imu message.
     m.lio_time = meas.lidar_frame_end_time;
