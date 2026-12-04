@@ -87,6 +87,10 @@ public:
   double res_mean_last = 0.05;
   double gyr_cov = 0, acc_cov = 0, inv_expo_cov = 0;
   double blind_rgb_points = 0.0;
+  /// 点云着色 ROI：只对投影落在图像中心 color_crop_ratio×宽高窗口内的点染色，
+  /// 窗口外的点丢弃。1.0 = 全幅（原行为）；0.5 = 中心 1/2 宽高（=1/4 面积，
+  /// 相当于 1280x1024 中的 640x512）。跟踪仍用全幅图像，只是染色收敛到中心。
+  double color_crop_ratio = 1.0;
   double last_timestamp_lidar = -1.0, last_timestamp_imu = -1.0, last_timestamp_img = -1.0;
   double filter_size_surf_min = 0;
   double filter_size_pcd = 0;

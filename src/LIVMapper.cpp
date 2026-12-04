@@ -126,6 +126,7 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
   this->node->declare_parameter<vector<double>>("camera.dist_coeffs", vector<double>{});
 
   this->node->declare_parameter<double>("publish.blind_rgb_points", 0.01);
+  this->node->declare_parameter<double>("publish.color_crop_ratio", 1.0);
   this->node->declare_parameter<int>("publish.pub_scan_num", 1);
   this->node->declare_parameter<bool>("publish.pub_effect_point_en", false);
   this->node->declare_parameter<bool>("publish.dense_map_en", false);
@@ -205,6 +206,7 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
   this->node->get_parameter("camera.dist_coeffs", cam_dist_coeffs);
 
   this->node->get_parameter("publish.blind_rgb_points", blind_rgb_points);
+  this->node->get_parameter("publish.color_crop_ratio", color_crop_ratio);
   this->node->get_parameter("publish.pub_scan_num", pub_scan_num);
   this->node->get_parameter("publish.pub_effect_point_en", pub_effect_point_en);
   this->node->get_parameter("publish.dense_map_en", dense_map_en);
@@ -1512,6 +1514,12 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
       laserCloudWorldRGB->reserve(size);
       // double inv_expo = _state.inv_expo_time;
       cv::Mat img_rgb = vio_manager->img_rgb;
+      // 只在图像中心 color_crop_ratio×宽高窗口内取色（跟踪仍用全幅）。窗口外丢弃。
+      const bool roi_on = (color_crop_ratio < 1.0) && !img_rgb.empty();
+      const float roi_cx = 0.5f * img_rgb.cols;
+      const float roi_cy = 0.5f * img_rgb.rows;
+      const float roi_hw = 0.5f * img_rgb.cols * (float)color_crop_ratio;
+      const float roi_hh = 0.5f * img_rgb.rows * (float)color_crop_ratio;
       for (size_t i = 0; i < size; i++)
       {
         PointTypeRGB pointRGB;
@@ -1525,6 +1533,9 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
 
         if (vio_manager->new_frame_->cam_->isInFrame(pc.cast<int>(), 3)) // 100
         {
+          if (roi_on && (pc[0] < roi_cx - roi_hw || pc[0] > roi_cx + roi_hw ||
+                         pc[1] < roi_cy - roi_hh || pc[1] > roi_cy + roi_hh))
+            continue;
           V3F pixel = vio_manager->getInterpolatedPixel(img_rgb, pc);
           pointRGB.r = pixel[2];
           pointRGB.g = pixel[1];
