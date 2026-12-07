@@ -22,17 +22,23 @@ which is included as part of this source code package.
 #include <cv_bridge/cv_bridge.h>
 #endif
 #include <image_transport/image_transport.hpp>
+#include <functional>
 #include <tf2_ros/transform_broadcaster.h>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <nav_msgs/msg/path.hpp>
+#include <std_msgs/msg/float64.hpp>
 #include <vikit/camera_loader.h>
 
 class LIVMapper
 {
 public:
-  LIVMapper(rclcpp::Node::SharedPtr &node, std::string node_name);
+  LIVMapper(rclcpp::Node::SharedPtr &node, std::string node_name,
+            const rclcpp::NodeOptions& node_options = rclcpp::NodeOptions());
   ~LIVMapper();
   void initializeSubscribersAndPublishers(rclcpp::Node::SharedPtr &nh, image_transport::ImageTransport &it_);
+  // 仅创建输出发布器（拆分 VIO 节点使用）；不创建雷达/IMU/图像订阅和传播定时器。
+  void initializePublishers(rclcpp::Node::SharedPtr &nh, image_transport::ImageTransport &it_);
+  void initializeSensorSubscriptions();
   void initializeComponents(rclcpp::Node::SharedPtr &node);
   void initializeFiles();
   void run(rclcpp::Node::SharedPtr &node);
@@ -58,6 +64,9 @@ public:
 #endif
   void imu_cbk(const sensor_msgs::msg::Imu::ConstSharedPtr &msg_in);
   void img_cbk(const sensor_msgs::msg::Image::ConstSharedPtr &msg_in);
+  // Split LIO: VIO forwards only the image stamp after applying the same
+  // offset. This preserves LIVO cut scheduling without a second image stream.
+  void imageTimeCbk(const std_msgs::msg::Float64::ConstSharedPtr &msg_in);
   void publish_img_rgb(const image_transport::Publisher &pubImage, VIOManagerPtr vio_manager);
   void publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr &pubLaserCloudFullRes, VIOManagerPtr vio_manager);
   void publish_visual_sub_map(const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr &pubSubVisualMap);
@@ -66,6 +75,15 @@ public:
   void publish_mavros(const rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr &mavros_pose_publisher);
   void publish_path(const rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr &pubPath);
   void readParameters(rclcpp::Node::SharedPtr &node);
+
+  // 拆分/组合适配钩子：在 LIO 地图更新、状态与点方差就绪后调用。
+  // 默认空实现，不改变原单体行为；回调不得修改状态或长期阻塞 LIO 线程。
+  std::function<void(LIVMapper &)> lio_update_hook;
+  // Split LIO has vio_update_en=false, so handleVIO() is skipped even though
+  // processImu() has already propagated _state to the image cut time. This
+  // read-only observation hook runs after that propagation and before the
+  // no-op VIO branch returns. Default empty preserves native behavior.
+  std::function<void(LIVMapper &)> image_state_hook;
   template <typename T> void set_posestamp(T &out);
   template <typename T> void pointBodyToWorld(const Eigen::Matrix<T, 3, 1> &pi, Eigen::Matrix<T, 3, 1> &po);
   template <typename T> Eigen::Matrix<T, 3, 1> pointBodyToWorld(const Eigen::Matrix<T, 3, 1> &pi);
@@ -137,6 +155,8 @@ public:
 
   bool lidar_pushed = false, imu_en, gravity_est_en, flg_reset = false, ba_bg_est_en = true;
   bool dense_map_en = false;
+  // false 时保留图像参与 LIO 切包与时间同步，但不执行 VIO 光度更新（LIO 拆分节点）。
+  bool vio_update_en = true;
   int img_en = 1, imu_int_frame = 3;
   bool normal_en = true;
   bool exposure_estimate_en = false;
@@ -219,6 +239,7 @@ public:
 #endif
   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr sub_imu;
   rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr sub_img;
+  rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr sub_image_time;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFullRes;
   // 体系(LiDAR 系)去畸变点云：供外部着色节点（方案 A/B）做逐点运动补偿
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudBody;

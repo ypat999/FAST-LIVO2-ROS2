@@ -1,5 +1,10 @@
 Log/*
+Log
 build/*
+install/
+log/
+launch/__pycache__/
+*.pyc
 
 # Local assistant/project notes
 CLAUDE.md

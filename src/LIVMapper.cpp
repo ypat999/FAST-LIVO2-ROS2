@@ -15,8 +15,9 @@ which is included as part of this source code package.
 #include <opencv2/imgproc.hpp>
 
 using namespace Sophus;
-LIVMapper::LIVMapper(rclcpp::Node::SharedPtr &node, std::string node_name)
-    : node(std::make_shared<rclcpp::Node>(node_name)),
+LIVMapper::LIVMapper(rclcpp::Node::SharedPtr &node, std::string node_name,
+                     const rclcpp::NodeOptions& node_options)
+    : node(std::make_shared<rclcpp::Node>(node_name, node_options)),
       extT(0, 0, 0),
       extR(M3D::Identity())
 {
@@ -59,6 +60,7 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
   this->node->declare_parameter<bool>("common.ros_driver_bug_fix", false);
   this->node->declare_parameter<int>("common.img_en", 1);
   this->node->declare_parameter<int>("common.lidar_en", 1);
+  this->node->declare_parameter<bool>("split.vio_update_en", true);
   this->node->declare_parameter<std::string>("common.img_topic", "/left_camera/image");
 
   this->node->declare_parameter<bool>("vio.normal_en", true);
@@ -137,6 +139,7 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
   this->node->get_parameter("common.ros_driver_bug_fix", ros_driver_fix_en);
   this->node->get_parameter("common.img_en", img_en);
   this->node->get_parameter("common.lidar_en", lidar_en);
+  this->node->get_parameter("split.vio_update_en", vio_update_en);
   this->node->get_parameter("common.img_topic", img_topic);
 
   this->node->get_parameter("vio.normal_en", normal_en);
@@ -227,7 +230,9 @@ void LIVMapper::initializeComponents(rclcpp::Node::SharedPtr &node)
   voxelmap_manager->extT_ << VEC_FROM_ARRAY(extrinT);
   voxelmap_manager->extR_ << MAT_FROM_ARRAY(extrinR);
 
-  if (!vk::camera_loader::loadFromRosNs(this->node, "parameter_blackboard", vio_manager->cam)) throw std::runtime_error("Camera model not correctly specified.");
+  // LIO-only 拆分节点仍按图像时刻切包并订阅图像，但不初始化光度模型；
+  // 因此这里不能把 img_en 置 0，否则状态时刻会退化成扫描尾。
+  if (vio_update_en && !vk::camera_loader::loadFromRosNs(this->node, "parameter_blackboard", vio_manager->cam)) throw std::runtime_error("Camera model not correctly specified.");
 
   vio_manager->grid_size = grid_size;
   vio_manager->patch_size = patch_size;
@@ -236,6 +241,20 @@ void LIVMapper::initializeComponents(rclcpp::Node::SharedPtr &node)
   vio_manager->setLidarToCameraExtrinsic(cameraextrinR, cameraextrinT);
   vio_manager->state = &_state;
   vio_manager->state_propagat = &state_propagat;
+  if (!vio_update_en) {
+    // Keep the original LIVO sync schedule: images define the LIO cut time,
+    // and stateEstimationAndMapping() skips only handleVIO().
+    slam_mode_ = (img_en && lidar_en) ? LIVO : imu_en ? ONLY_LIO : ONLY_LO;
+    p_imu->set_extrinsic(extT, extR);
+    p_imu->set_gyr_cov_scale(V3D(gyr_cov, gyr_cov, gyr_cov));
+    p_imu->set_acc_cov_scale(V3D(acc_cov, acc_cov, acc_cov));
+    p_imu->set_imu_init_frame_num(imu_int_frame);
+    if (!imu_en) p_imu->disable_imu();
+    if (!gravity_est_en) p_imu->disable_gravity_est();
+    if (!ba_bg_est_en) p_imu->disable_bias_est();
+    if (!exposure_estimate_en) p_imu->disable_exposure_est();
+    return;
+  }
   vio_manager->max_iterations = max_iterations;
   vio_manager->img_point_cov = IMG_POINT_COV;
   vio_manager->normal_en = normal_en;
@@ -302,7 +321,12 @@ void LIVMapper::initializeFiles()
 
 void LIVMapper::initializeSubscribersAndPublishers(rclcpp::Node::SharedPtr &node, image_transport::ImageTransport &it_)
 {
-  image_transport::ImageTransport it(this->node);
+  initializePublishers(node, it_);
+  initializeSensorSubscriptions();
+}
+
+void LIVMapper::initializeSensorSubscriptions()
+{
   if (p_pre->lidar_type == AVIA || p_pre->lidar_type == MID360) {
 #if defined(USE_LIVOX_ROS_DRIVER2) && defined(USE_LIVOX_INTERFACES)
     // Both livox msg packages available — use livox_msg_type param to select
@@ -325,8 +349,30 @@ void LIVMapper::initializeSubscribersAndPublishers(rclcpp::Node::SharedPtr &node
     sub_pcl = this->node->create_subscription<sensor_msgs::msg::PointCloud2>(lid_topic, 200000, std::bind(&LIVMapper::standard_pcl_cbk, this, std::placeholders::_1));
   }
   sub_imu = this->node->create_subscription<sensor_msgs::msg::Imu>(imu_topic, 200000, std::bind(&LIVMapper::imu_cbk, this, std::placeholders::_1));
-  sub_img = this->node->create_subscription<sensor_msgs::msg::Image>(img_topic, 200000, std::bind(&LIVMapper::img_cbk, this, std::placeholders::_1));
-  
+  if (vio_update_en) {
+    sub_img = this->node->create_subscription<sensor_msgs::msg::Image>(
+        img_topic, 200000,
+        std::bind(&LIVMapper::img_cbk, this, std::placeholders::_1));
+  } else {
+    // The split VIO node owns the image stream and forwards lightweight
+    // corrected timestamps. A second full-resolution image subscription can
+    // stall reliable rosbag playback and wastes memory bandwidth.
+    const std::string image_time_topic =
+        this->node->has_parameter("split.image_time_topic")
+            ? this->node->get_parameter("split.image_time_topic").as_string()
+            : this->node->declare_parameter<std::string>(
+                  "split.image_time_topic", "/lio/fl2/image_time");
+    sub_image_time = this->node->create_subscription<std_msgs::msg::Float64>(
+        image_time_topic, rclcpp::QoS(100).best_effort(),
+        std::bind(&LIVMapper::imageTimeCbk, this, std::placeholders::_1));
+  }
+}
+
+void LIVMapper::initializePublishers(rclcpp::Node::SharedPtr &node, image_transport::ImageTransport &it_)
+{
+  (void)node;
+  (void)it_;
+  image_transport::ImageTransport it(this->node);
   pubLaserCloudFullRes = this->node->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered", 100);
   pubLaserCloudBody = this->node->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered_body", 100);
   pubOdomAftMappedLidar = this->node->create_publisher<nav_msgs::msg::Odometry>("/aft_mapped_lidar_to_init", 100);
@@ -403,7 +449,14 @@ void LIVMapper::stateEstimationAndMapping()
   switch (LidarMeasures.lio_vio_flg) 
   {
     case VIO:
-      handleVIO();
+      if (vio_update_en) {
+        handleVIO();
+      } else if (image_state_hook) {
+        // _state was propagated to measures.back().vio_time by processImu().
+        // Do not publish LioFrame points here: this is an image-cut state, not
+        // a new LIO map update. Only trajectory/diagnostic consumers use it.
+        image_state_hook(*this);
+      }
       break;
     case LIO:
     case LO:
@@ -728,6 +781,8 @@ void LIVMapper::handleLIO()
   fout_out << std::setw(20) << LidarMeasures.last_lio_update_time - _first_lidar_time << " " << euler_cur.transpose() * 57.3 << " "
             << _state.pos_end.transpose() << " " << _state.vel_end.transpose() << " " << _state.bias_g.transpose() << " "
             << _state.bias_a.transpose() << " " << V3D(_state.inv_expo_time, 0, 0).transpose() << " " << feats_undistort->points.size() << std::endl;
+
+  if (lio_update_hook) lio_update_hook(*this);
 }
 
 void LIVMapper::savePCD() 
@@ -1166,7 +1221,10 @@ void LIVMapper::img_cbk(const sensor_msgs::msg::Image::ConstSharedPtr &msg_in)
   double msg_header_time = stamp2Sec(msg->header.stamp) + img_time_offset;
   if (abs(msg_header_time - last_timestamp_img) < 0.001) return;
   RCLCPP_INFO(this->node->get_logger(), "Get image, its header time: %.6f", msg_header_time);
-  if (last_timestamp_lidar < 0) return;
+  // With VIO disabled there is no prior image stream to establish the Lidar
+  // timestamp. Keep the first timestamp-only images so LIVO sync can start;
+  // they carry no pixels and are consumed solely as cut times.
+  if (last_timestamp_lidar < 0 && vio_update_en) return;
 
   if (msg_header_time < last_timestamp_img)
   {
@@ -1186,7 +1244,9 @@ void LIVMapper::img_cbk(const sensor_msgs::msg::Image::ConstSharedPtr &msg_in)
     return;
   }
 
-  cv::Mat img_cur = getImageFromMsg(msg);
+  // LIO-only 拆分节点仍消费图像时间以维持切包，但不需要解码/去畸变。
+  cv::Mat img_cur;
+  if (vio_update_en) img_cur = getImageFromMsg(msg);
 
   // 相机畸变补偿：
   // FAST-Calib 求外参时是「先 cv::undistort 去畸变、再用纯针孔 K 投影」，
@@ -1194,6 +1254,7 @@ void LIVMapper::img_cbk(const sensor_msgs::msg::Image::ConstSharedPtr &msg_in)
   // 于是 FAST-LIVO2 拿针孔模型去投影原始畸变图，视场中部约差 9 px、边缘反向
   // 约差 7 px，表现为标定板中心尚可、墙面/门框边缘明显着色错位。
   // 这里按同一套 K / D 先把图去畸变，使投影模型与实际像素一一对应。
+  if (vio_update_en)
   {
     static cv::Mat map1, map2;
     if (undistort_en && cam_dist_coeffs.size() >= 4 && map1.empty())
@@ -1229,6 +1290,24 @@ void LIVMapper::img_cbk(const sensor_msgs::msg::Image::ConstSharedPtr &msg_in)
   // cv::imshow("img", img);
   // cv::waitKey(1);
   // cout<<"last_timestamp_img:::"<<last_timestamp_img<<endl;
+  mtx_buffer.unlock();
+  sig_buffer.notify_all();
+}
+
+void LIVMapper::imageTimeCbk(const std_msgs::msg::Float64::ConstSharedPtr &msg)
+{
+  if (!msg || !std::isfinite(msg->data)) return;
+  const double image_time = msg->data;  // already raw header + img_time_offset
+  if (std::abs(image_time - last_timestamp_img) < 0.001) return;
+  if (image_time < last_timestamp_img) return;
+  if (image_time - last_timestamp_img < 0.02) return;
+
+  mtx_buffer.lock();
+  // Empty Mat is intentional: split LIO uses only the timestamp for cuts and
+  // never calls handleVIO/image decoding.
+  img_buffer.emplace_back();
+  img_time_buffer.push_back(image_time);
+  last_timestamp_img = image_time;
   mtx_buffer.unlock();
   sig_buffer.notify_all();
 }

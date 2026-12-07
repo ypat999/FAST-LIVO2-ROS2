@@ -121,6 +121,9 @@ if(NOT Sophus_INCLUDE_DIRS)
   set(Sophus_INCLUDE_DIRS "${_sophus_prefix}/include")
   message(WARNING "Sophus_INCLUDE_DIRS 回退为 ${Sophus_INCLUDE_DIRS}")
 endif()
+if(NOT EXISTS "${Sophus_INCLUDE_DIRS}/sophus/se3.hpp" AND EXISTS "/opt/ros/humble/include/sophus/se3.hpp")
+  list(APPEND Sophus_INCLUDE_DIRS "/opt/ros/humble/include")
+endif()
 
 find_package(Boost REQUIRED COMPONENTS thread)
 find_package(fmt REQUIRED)
@@ -181,9 +184,24 @@ ament_target_dependencies(laser_mapping ${dependencies})
 
 # linking libraries or executables to public dependencies
 find_library(VIKIT_COMMON_LIB vikit_common
-    HINTS ${CMAKE_INSTALL_PREFIX}/../vikit_common/lib)
+    HINTS ${CMAKE_INSTALL_PREFIX}/../vikit_common/lib
+          ${vikit_common_LIBRARY_DIRS} ${vikit_common_LIB_DIRS}
+          $ENV{HOME}/fastlivo2_ws/install/vikit_common/lib
+          $ENV{HOME}/fastlivo2_ws/build/vikit_common)
 find_library(VIKIT_ROS_LIB vikit_ros
-    HINTS ${CMAKE_INSTALL_PREFIX}/../vikit_ros/lib)
+    HINTS ${CMAKE_INSTALL_PREFIX}/../vikit_ros/lib
+          ${vikit_ros_LIBRARY_DIRS} ${vikit_ros_LIB_DIRS})
+if(NOT VIKIT_COMMON_LIB AND vikit_common_LIBRARIES)
+  list(FILTER vikit_common_LIBRARIES INCLUDE REGEX "vikit_common")
+  list(GET vikit_common_LIBRARIES 0 VIKIT_COMMON_LIB)
+endif()
+if(NOT VIKIT_ROS_LIB AND vikit_ros_LIBRARIES)
+  list(FILTER vikit_ros_LIBRARIES INCLUDE REGEX "vikit_ros")
+  list(GET vikit_ros_LIBRARIES 0 VIKIT_ROS_LIB)
+endif()
+if(NOT VIKIT_COMMON_LIB)
+  message(FATAL_ERROR "vikit_common library not found; source its install/setup.bash or set VIKIT_COMMON_LIB")
+endif()
 target_link_libraries(laser_mapping
     ${VIKIT_COMMON_LIB}
     ${VIKIT_ROS_LIB}
@@ -217,11 +235,21 @@ if(mimalloc_FOUND)
   target_link_libraries(fastlivo_mapping mimalloc)
 endif()
 
-# Install the executable
+# Install the executable and algorithm libraries for the split/adapter package.
 install(TARGETS
   fastlivo_mapping
   DESTINATION lib/${PROJECT_NAME}
 )
+install(TARGETS
+  vio lio pre imu_proc laser_mapping utils
+  EXPORT export_fast_livo
+  ARCHIVE DESTINATION lib
+  LIBRARY DESTINATION lib
+  RUNTIME DESTINATION bin
+  INCLUDES DESTINATION include
+)
+install(DIRECTORY include/ DESTINATION include)
+ament_export_targets(export_fast_livo HAS_LIBRARY_TARGET)
 
 install(
   DIRECTORY config launch rviz_cfg
@@ -232,6 +260,13 @@ install(
 ament_export_dependencies(
   rclcpp
   rclpy
+  vikit_common
+  vikit_ros
+  cv_bridge
+  image_transport
+  OpenMP
+  fmt
+  Sophus
   geometry_msgs
   nav_msgs
   sensor_msgs
