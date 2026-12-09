@@ -18,6 +18,7 @@ set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -O0 -g")
 message(STATUS "Current CPU architecture: ${CMAKE_SYSTEM_PROCESSOR}")
 
 # Specific settings for Release build
+option(FL2_ENABLE_NATIVE_ARCH "Enable CPU-specific tuning (may mismatch system PCL Eigen alignment)" ON)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|aarch64|ARM|AARCH64)")
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64")
     # 64-bit ARM optimizations (e.g., RK3588 and Jetson Orin NX)
@@ -31,8 +32,13 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|aarch64|ARM|AARCH64)")
   add_definitions(-DARM_ARCH)
 else()
   # x86-64 (Intel/AMD) optimizations
-  set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -march=native -mtune=native -funroll-loops") #-flto
-  message(STATUS "Using general x86 optimizations: -O3 -march=native -mtune=native -funroll-loops") 
+  if(FL2_ENABLE_NATIVE_ARCH)
+    set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -march=native -mtune=native -funroll-loops") #-flto
+    message(STATUS "Using general x86 optimizations: -O3 -march=native -mtune=native -funroll-loops")
+  else()
+    set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -funroll-loops")
+    message(STATUS "Using portable x86 optimizations: -O3 -funroll-loops (native arch disabled)")
+  endif()
   add_definitions(-DX86_ARCH)
 endif()
 
@@ -59,6 +65,7 @@ else()
 endif()
 
 # Check for OpenMP support
+find_package(OpenSSL REQUIRED)
 find_package(OpenMP QUIET)
 if(OpenMP_CXX_FOUND)
   message(STATUS "OpenMP found")
@@ -86,6 +93,7 @@ find_package(visualization_msgs REQUIRED)
 find_package(pcl_ros REQUIRED)
 find_package(pcl_conversions REQUIRED)
 find_package(tf2_ros REQUIRED)
+find_package(rosbag2_cpp QUIET)
 # Support both livox_ros_driver2 (newer) and livox_interfaces (older) CustomMsg
 find_package(livox_ros_driver2 QUIET)
 find_package(livox_interfaces QUIET
@@ -160,6 +168,9 @@ endif()
 if(livox_interfaces_FOUND)
   list(APPEND dependencies livox_interfaces)
 endif()
+if(rosbag2_cpp_FOUND)
+  list(APPEND dependencies rosbag2_cpp)
+endif()
 
 set(COMMON_DEPENDENCIES OpenMP::OpenMP_CXX fmt::fmt)
 
@@ -175,6 +186,9 @@ add_library(pre src/preprocess.cpp)
 add_library(imu_proc src/IMU_Processing.cpp)
 add_library(laser_mapping src/LIVMapper.cpp)
 add_library(utils src/utils.cpp)
+if(rosbag2_cpp_FOUND)
+  target_compile_definitions(laser_mapping PUBLIC FAST_LIVO_HAS_ROSBAG2_CPP=1)
+endif()
 
 ament_target_dependencies(vio ${dependencies} )
 ament_target_dependencies(lio ${dependencies})
@@ -206,6 +220,7 @@ target_link_libraries(laser_mapping
     ${VIKIT_COMMON_LIB}
     ${VIKIT_ROS_LIB}
     ${COMMON_DEPENDENCIES}
+    OpenSSL::Crypto
 )
 target_link_libraries(vio ${COMMON_DEPENDENCIES})
 target_link_libraries(lio utils ${COMMON_DEPENDENCIES})
@@ -273,6 +288,7 @@ ament_export_dependencies(
   pcl_ros
   pcl_conversions
   tf2_ros
+  rosbag2_cpp
   Eigen3
   PCL
   OpenCV 

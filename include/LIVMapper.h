@@ -23,6 +23,10 @@ which is included as part of this source code package.
 #endif
 #include <image_transport/image_transport.hpp>
 #include <functional>
+#include <atomic>
+#include <cstdint>
+#include <fstream>
+#include <chrono>
 #include <tf2_ros/transform_broadcaster.h>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <nav_msgs/msg/path.hpp>
@@ -84,6 +88,53 @@ public:
   // read-only observation hook runs after that propagation and before the
   // no-op VIO branch returns. Default empty preserves native behavior.
   std::function<void(LIVMapper &)> image_state_hook;
+  // Default empty: native processFrame runs locally. In parity mode the split
+  // LIO uses this boundary for a synchronous VIO request/response.
+  std::function<void(LIVMapper &)> vio_process_hook;
+  void parityTrace(const char *stage, const char *result = nullptr);
+  void parityInputTrace(const char *stage, const char *topic, double stamp,
+                        size_t bytes, const std::string &content_sha256,
+                        uint64_t bag_index = 0, int64_t bag_timestamp_ns = -1);
+  bool parityDirectPump();
+  void parityDirectFinish(const std::string &status, const std::string &reason);
+  std::string parity_trace_path_;
+  std::ofstream parity_trace_stream_;
+  uint64_t parity_sequence_{0};
+  uint64_t parity_input_sequence_{0};
+  double parity_guard_head_gap_{-1.0}, parity_guard_tail_gap_{-1.0};
+  double parity_guard_lidar_gap_{-1.0};
+  bool parity_odom_lidar_published_{false};
+  std::string parity_last_odom_lidar_sha256_;
+  bool parity_trace_enabled_{false};
+  bool parity_native_image_input_{false};
+  bool parity_preload_enabled_{false};
+  int parity_preload_lidar_{0};
+  int parity_preload_imu_{0};
+  int parity_preload_image_{0};
+  std::atomic<int> parity_recv_lidar_{0};
+  std::atomic<int> parity_recv_imu_{0};
+  std::atomic<int> parity_recv_image_{0};
+  std::string parity_direct_bag_;
+  std::string parity_direct_done_path_;
+  std::string parity_runtime_elf_path_;
+  double parity_direct_start_{0.0};
+  double parity_direct_window_{0.0};
+  double parity_direct_stall_timeout_{120.0};
+  uint64_t parity_direct_bag_origin_ns_{0};
+  uint64_t parity_direct_end_ns_{0};
+  uint64_t parity_direct_next_index_{0};
+  uint64_t parity_direct_accepted_{0};
+  uint64_t parity_direct_last_queue_size_{0};
+  uint64_t parity_direct_unchanged_syncs_{0};
+  bool parity_direct_enabled_{false};
+  bool parity_vio_client_{false};
+  bool parity_direct_preload_all_{false};
+  bool parity_direct_initialized_{false};
+  bool parity_direct_eof_{false};
+  bool parity_direct_finished_{false};
+  std::shared_ptr<void> parity_direct_reader_;
+  std::shared_ptr<void> parity_direct_pending_;
+  std::chrono::steady_clock::time_point parity_direct_wait_since_;
   template <typename T> void set_posestamp(T &out);
   template <typename T> void pointBodyToWorld(const Eigen::Matrix<T, 3, 1> &pi, Eigen::Matrix<T, 3, 1> &po);
   template <typename T> Eigen::Matrix<T, 3, 1> pointBodyToWorld(const Eigen::Matrix<T, 3, 1> &pi);

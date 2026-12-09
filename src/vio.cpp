@@ -1956,7 +1956,7 @@ void VIOManager::processFrame(cv::Mat &img, vector<pointWithVar> &pg, const unor
 
   new_frame_.reset(new Frame(cam, img));
   updateFrameState(*state);
-  
+
   resetGrid();
 
   double t1 = omp_get_wtime();

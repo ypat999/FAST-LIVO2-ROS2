@@ -126,7 +126,9 @@ public:
   double td_last_grad_sum   = 0.0;       // diagnostic
   double td_last_jac_sq_sum = 0.0;       // diagnostic
 
-  SubSparseMap *visual_submap;
+  // initializeVIO() is skipped in LIO-only mode. Keep destruction valid on
+  // that path without changing online processing or scheduling.
+  SubSparseMap *visual_submap = nullptr;
   std::vector<std::vector<V3D>> rays_with_sample_points;
 
   double compute_jacobian_time, update_ekf_time;

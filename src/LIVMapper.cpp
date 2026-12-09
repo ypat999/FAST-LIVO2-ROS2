@@ -11,8 +11,18 @@ which is included as part of this source code package.
 */
 
 #include "LIVMapper.h"
+#include "parity_trace.hpp"
 #include <vikit/camera_loader.h>
 #include <opencv2/imgproc.hpp>
+#include <unistd.h>
+#include <climits>
+#include <cstdio>
+#if defined(FAST_LIVO_HAS_ROSBAG2_CPP)
+#include <rosbag2_cpp/reader.hpp>
+#include <rosbag2_storage/storage_options.hpp>
+#include <rosbag2_storage/storage_filter.hpp>
+#include <rosbag2_cpp/converter_options.hpp>
+#endif
 
 using namespace Sophus;
 LIVMapper::LIVMapper(rclcpp::Node::SharedPtr &node, std::string node_name,
@@ -61,6 +71,21 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
   this->node->declare_parameter<int>("common.img_en", 1);
   this->node->declare_parameter<int>("common.lidar_en", 1);
   this->node->declare_parameter<bool>("split.vio_update_en", true);
+  this->node->declare_parameter<bool>("split.native_parity", false);
+  this->node->declare_parameter<bool>("split.parity_vio_client", false);
+  this->node->declare_parameter<std::string>("parity.trace_path", "");
+  this->node->declare_parameter<bool>("parity.native_image_input", false);
+  this->node->declare_parameter<bool>("parity.preload_enabled", false);
+  this->node->declare_parameter<int>("parity.preload_lidar", 0);
+  this->node->declare_parameter<int>("parity.preload_imu", 0);
+  this->node->declare_parameter<int>("parity.preload_image", 0);
+  this->node->declare_parameter<std::string>("parity.direct_bag", "");
+  this->node->declare_parameter<double>("parity.direct_start", 0.0);
+  this->node->declare_parameter<double>("parity.direct_window", 0.0);
+  this->node->declare_parameter<double>("parity.direct_stall_timeout", 120.0);
+  this->node->declare_parameter<bool>("parity.direct_preload_all", false);
+  this->node->declare_parameter<std::string>("parity.direct_done_path", "");
+  this->node->declare_parameter<std::string>("parity.runtime_elf_path", "");
   this->node->declare_parameter<std::string>("common.img_topic", "/left_camera/image");
 
   this->node->declare_parameter<bool>("vio.normal_en", true);
@@ -140,7 +165,45 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
   this->node->get_parameter("common.img_en", img_en);
   this->node->get_parameter("common.lidar_en", lidar_en);
   this->node->get_parameter("split.vio_update_en", vio_update_en);
+  bool native_parity = false;
+  this->node->get_parameter("split.native_parity", native_parity);
+  if (native_parity) vio_update_en = true;
+  this->node->get_parameter("split.parity_vio_client", parity_vio_client_);
+  parity_vio_client_ = parity_vio_client_ && native_parity;
+  this->node->get_parameter("parity.trace_path", parity_trace_path_);
+  this->node->get_parameter("parity.native_image_input", parity_native_image_input_);
+  this->node->get_parameter("parity.preload_enabled", parity_preload_enabled_);
+  this->node->get_parameter("parity.preload_lidar", parity_preload_lidar_);
+  this->node->get_parameter("parity.preload_imu", parity_preload_imu_);
+  this->node->get_parameter("parity.preload_image", parity_preload_image_);
+  this->node->get_parameter("parity.direct_bag", parity_direct_bag_);
+  this->node->get_parameter("parity.direct_start", parity_direct_start_);
+  this->node->get_parameter("parity.direct_window", parity_direct_window_);
+  this->node->get_parameter("parity.direct_stall_timeout", parity_direct_stall_timeout_);
+  this->node->get_parameter("parity.direct_preload_all", parity_direct_preload_all_);
+  this->node->get_parameter("parity.direct_done_path", parity_direct_done_path_);
+  this->node->get_parameter("parity.runtime_elf_path", parity_runtime_elf_path_);
+  if (!parity_runtime_elf_path_.empty()) {
+    char exe_path[PATH_MAX + 1] = {};
+    const ssize_t length = ::readlink("/proc/self/exe", exe_path, PATH_MAX);
+    if (length <= 0) throw std::runtime_error("readlink /proc/self/exe failed");
+    std::ofstream out(parity_runtime_elf_path_, std::ios::out | std::ios::trunc);
+    if (!out) throw std::runtime_error("cannot write runtime ELF path");
+    out << "{\"pid\":" << static_cast<long long>(getpid())
+        << ",\"exe\":\"" << exe_path << "\"}\n";
+  }
+  parity_direct_enabled_ = !parity_direct_bag_.empty();
+  if (parity_direct_enabled_ && parity_direct_done_path_.empty()) {
+    throw std::runtime_error("parity.direct_done_path is required with direct_bag");
+  }
   this->node->get_parameter("common.img_topic", img_topic);
+  parity_trace_enabled_ = !parity_trace_path_.empty();
+  if (parity_trace_enabled_) {
+    parity_trace_stream_.open(parity_trace_path_, std::ios::out | std::ios::trunc);
+    if (!parity_trace_stream_) {
+      throw std::runtime_error("cannot open parity trace: " + parity_trace_path_);
+    }
+  }
 
   this->node->get_parameter("vio.normal_en", normal_en);
   this->node->get_parameter("vio.inverse_composition_en", inverse_composition_en);
@@ -232,7 +295,9 @@ void LIVMapper::initializeComponents(rclcpp::Node::SharedPtr &node)
 
   // LIO-only 拆分节点仍按图像时刻切包并订阅图像，但不初始化光度模型；
   // 因此这里不能把 img_en 置 0，否则状态时刻会退化成扫描尾。
-  if (vio_update_en && !vk::camera_loader::loadFromRosNs(this->node, "parameter_blackboard", vio_manager->cam)) throw std::runtime_error("Camera model not correctly specified.");
+  if (vio_update_en && !parity_vio_client_ &&
+      !vk::camera_loader::loadFromRosNs(this->node, "parameter_blackboard", vio_manager->cam))
+    throw std::runtime_error("Camera model not correctly specified.");
 
   vio_manager->grid_size = grid_size;
   vio_manager->patch_size = patch_size;
@@ -274,7 +339,7 @@ void LIVMapper::initializeComponents(rclcpp::Node::SharedPtr &node)
   vio_manager->td_step_cap = td_step_cap;
   vio_manager->td_lambda = td_lambda;
   vio_manager->td_min_jac_sq = td_min_jac_sq;
-  vio_manager->initializeVIO();
+  if (!parity_vio_client_) vio_manager->initializeVIO();
 
   p_imu->set_extrinsic(extT, extR);
   p_imu->set_gyr_cov_scale(V3D(gyr_cov, gyr_cov, gyr_cov));
@@ -327,6 +392,9 @@ void LIVMapper::initializeSubscribersAndPublishers(rclcpp::Node::SharedPtr &node
 
 void LIVMapper::initializeSensorSubscriptions()
 {
+  // Direct parity replay invokes these same callbacks synchronously from the
+  // bag reader. Do not create competing ROS input subscriptions in that mode.
+  if (parity_direct_enabled_) return;
   if (p_pre->lidar_type == AVIA || p_pre->lidar_type == MID360) {
 #if defined(USE_LIVOX_ROS_DRIVER2) && defined(USE_LIVOX_INTERFACES)
     // Both livox msg packages available — use livox_msg_type param to select
@@ -349,7 +417,7 @@ void LIVMapper::initializeSensorSubscriptions()
     sub_pcl = this->node->create_subscription<sensor_msgs::msg::PointCloud2>(lid_topic, 200000, std::bind(&LIVMapper::standard_pcl_cbk, this, std::placeholders::_1));
   }
   sub_imu = this->node->create_subscription<sensor_msgs::msg::Imu>(imu_topic, 200000, std::bind(&LIVMapper::imu_cbk, this, std::placeholders::_1));
-  if (vio_update_en) {
+  if (vio_update_en || parity_native_image_input_) {
     sub_img = this->node->create_subscription<sensor_msgs::msg::Image>(
         img_topic, 200000,
         std::bind(&LIVMapper::img_cbk, this, std::placeholders::_1));
@@ -425,7 +493,217 @@ void LIVMapper::gravityAlignment()
   }
 }
 
-void LIVMapper::processImu() 
+void LIVMapper::parityTrace(const char *stage, const char *result)
+{
+  if (!parity_trace_enabled_) return;
+  if (std::string(stage) == "sync") {
+    ++parity_sequence_;
+    parity_odom_lidar_published_ = false;
+  }
+  std::lock_guard<std::mutex> lock(fast_livo_parity::traceMutex());
+  const auto &measures = LidarMeasures.measures;
+  parity_trace_stream_ << "{\"seq\":" << parity_sequence_
+                       << ",\"stage\":\"" << stage << "\""
+                       << ",\"flag\":" << static_cast<int>(LidarMeasures.lio_vio_flg)
+                       << ",\"last_lio_time\":" << std::setprecision(17)
+                       << LidarMeasures.last_lio_update_time
+                       << ",\"lidar_pushed\":" << (lidar_pushed ? 1 : 0)
+                       << ",\"measures\":" << measures.size();
+  if (!measures.empty()) {
+    const MeasureGroup &g = measures.back();
+    parity_trace_stream_ << ",\"lio_time\":" << g.lio_time
+                         << ",\"vio_time\":" << g.vio_time
+                         << ",\"imu_count\":" << g.imu.size()
+                         << ",\"image_empty\":" << (g.img.empty() ? 1 : 0);
+  }
+  parity_trace_stream_ << ",\"point_count\":"
+                       << (feats_undistort ? feats_undistort->size() : 0)
+                       << ",\"pv_count\":" << _pv_list.size()
+                       << ",\"pv_sha256\":\"" << fast_livo_parity::pvListSha256(_pv_list)
+                       << "\",\"undistort_sha256\":\""
+                       << fast_livo_parity::pointCloudSha256(feats_undistort)
+                       << "\",\"voxel_count\":" << voxelmap_manager->voxel_map_.size()
+                       << ",\"voxel_sha256\":\""
+                       << fast_livo_parity::voxelMapSha256(voxelmap_manager->voxel_map_)
+                       << '"'
+                       << ",\"odom_lidar_published\":" << parity_odom_lidar_published_
+                       << ",\"odom_lidar_sha256\":\"" << parity_last_odom_lidar_sha256_
+                       << '"'
+                       << ",\"frame_num\":" << frame_num
+                       << ",\"img_time_offset\":" << img_time_offset
+                       << ",\"guard_frame\":" << guard_frame_num_
+                       << ",\"guard_skip_total\":" << guard_skip_total_
+                       << ",\"guard_consec\":" << guard_consec_skip_
+                       << ",\"guard_lidar_gap\":" << parity_guard_lidar_gap_
+                       << ",\"guard_head_gap\":" << parity_guard_head_gap_
+                       << ",\"guard_tail_gap\":" << parity_guard_tail_gap_;
+  if (result) parity_trace_stream_ << ",\"result\":\"" << result << '"';
+  parity_trace_stream_ << ',';
+  fast_livo_parity::writeStateJson(parity_trace_stream_, "state", _state);
+  parity_trace_stream_ << ',';
+  fast_livo_parity::writeStateJson(parity_trace_stream_, "propagat", state_propagat);
+  parity_trace_stream_ << "}\n";
+  parity_trace_stream_.flush();
+}
+
+void LIVMapper::parityInputTrace(const char *stage, const char *topic, double stamp,
+                                 size_t bytes, const std::string &content_sha256,
+                                 uint64_t bag_index, int64_t bag_timestamp_ns)
+{
+  if (!parity_trace_enabled_) return;
+  std::lock_guard<std::mutex> lock(fast_livo_parity::traceMutex());
+  parity_trace_stream_ << "{\"input_seq\":" << ++parity_input_sequence_
+                       << ",\"stage\":\"" << stage << "\",\"topic\":\"" << topic
+                       << "\",\"bag_index\":" << bag_index
+                       << ",\"bag_timestamp_ns\":" << bag_timestamp_ns
+                       << ",\"stamp\":" << std::setprecision(17) << stamp
+                       << ",\"bytes\":" << bytes << ",\"sha256\":\"" << content_sha256
+                       << "\"}\n";
+  parity_trace_stream_.flush();
+}
+
+void LIVMapper::parityDirectFinish(const std::string &status, const std::string &reason)
+{
+  if (parity_direct_finished_) return;
+  parity_direct_finished_ = true;
+  const std::string tmp = parity_direct_done_path_ + ".tmp";
+  {
+    std::ofstream out(tmp, std::ios::out | std::ios::trunc);
+    if (!out) throw std::runtime_error("cannot write parity direct status: " + tmp);
+    out << "{\n"
+        << "  \"schema\": \"fl2-parity-direct-v1\",\n"
+        << "  \"status\": \"" << status << "\",\n"
+        << "  \"reason\": \"" << reason << "\",\n"
+        << "  \"next_index\": " << parity_direct_next_index_ << ",\n"
+        << "  \"accepted\": " << parity_direct_accepted_ << ",\n"
+        << "  \"sequence\": " << parity_sequence_ << ",\n"
+        << "  \"remaining_imu\": " << imu_buffer.size() << ",\n"
+        << "  \"remaining_lidar\": " << lid_raw_data_buffer.size() << ",\n"
+        << "  \"remaining_image\": " << img_buffer.size() << ",\n"
+        << "  \"origin_bag_timestamp_ns\": " << parity_direct_bag_origin_ns_ << ",\n"
+        << "  \"end_bag_timestamp_ns\": " << parity_direct_end_ns_ << "\n"
+        << "}\n";
+  }
+  if (std::rename(tmp.c_str(), parity_direct_done_path_.c_str()) != 0) {
+    throw std::runtime_error("cannot rename parity direct status: " +
+                             parity_direct_done_path_);
+  }
+  RCLCPP_INFO(this->node->get_logger(),
+              "[parity-direct] %s: %s index=%lu sequence=%lu",
+              status.c_str(), reason.c_str(),
+              static_cast<unsigned long>(parity_direct_next_index_),
+              static_cast<unsigned long>(parity_sequence_));
+}
+
+bool LIVMapper::parityDirectPump()
+{
+#if defined(FAST_LIVO_HAS_ROSBAG2_CPP)
+  using rosbag2_cpp::Reader;
+  using rosbag2_storage::SerializedBagMessage;
+  if (parity_direct_eof_) return false;
+  if (!parity_direct_initialized_) {
+    rosbag2_storage::StorageOptions storage;
+    storage.uri = parity_direct_bag_;
+    rosbag2_cpp::ConverterOptions converter{"cdr", "cdr"};
+    auto reader = std::make_shared<Reader>();
+    reader->open(storage, converter);
+    rosbag2_storage::StorageFilter filter;
+    filter.topics = {lid_topic, imu_topic, img_topic};
+    reader->set_filter(filter);
+    // Keep the same origin as bag_input_manifest.py: the earliest selected
+    // message timestamp, not the metadata's rounded starting_time.
+    parity_direct_reader_ = reader;
+    if (reader->has_next()) {
+      parity_direct_pending_ = std::static_pointer_cast<void>(reader->read_next());
+      auto first = std::static_pointer_cast<SerializedBagMessage>(parity_direct_pending_);
+      parity_direct_bag_origin_ns_ = static_cast<uint64_t>(first->time_stamp);
+    }
+    const uint64_t begin = parity_direct_bag_origin_ns_ +
+        static_cast<uint64_t>(std::llround(parity_direct_start_ * 1e9));
+    parity_direct_end_ns_ = parity_direct_window_ > 0.0
+        ? begin + static_cast<uint64_t>(std::llround(parity_direct_window_ * 1e9)) : 0;
+    parity_direct_wait_since_ = std::chrono::steady_clock::now();
+    parity_direct_initialized_ = true;
+    RCLCPP_INFO(this->node->get_logger(),
+                "[parity-direct] open origin=%lu end=%lu",
+                static_cast<unsigned long>(parity_direct_bag_origin_ns_),
+                static_cast<unsigned long>(parity_direct_end_ns_));
+  }
+  auto reader = std::static_pointer_cast<Reader>(parity_direct_reader_);
+  if (!parity_direct_pending_ && reader->has_next()) {
+    parity_direct_pending_ = std::static_pointer_cast<void>(reader->read_next());
+  }
+  if (parity_direct_pending_) {
+    auto candidate = std::static_pointer_cast<SerializedBagMessage>(parity_direct_pending_);
+    const uint64_t begin = parity_direct_bag_origin_ns_ +
+        static_cast<uint64_t>(std::llround(parity_direct_start_ * 1e9));
+    if (candidate->time_stamp < static_cast<rcutils_time_point_value_t>(begin)) {
+      parity_direct_pending_.reset();
+      return true;
+    }
+    if (parity_direct_end_ns_ &&
+        candidate->time_stamp >= static_cast<rcutils_time_point_value_t>(parity_direct_end_ns_)) {
+      parity_direct_eof_ = true;
+      return false;
+    }
+    ++parity_direct_next_index_;
+  }
+  if (!parity_direct_pending_) {
+    parity_direct_eof_ = true;
+    return false;
+  }
+
+  auto message = std::static_pointer_cast<SerializedBagMessage>(parity_direct_pending_);
+  const auto * bytes = message->serialized_data->buffer;
+  const size_t size = message->serialized_data->buffer_length;
+  const std::string topic = message->topic_name;
+  std::string kind;
+  if (topic == imu_topic) kind = "imu";
+  else if (topic == img_topic) kind = "image";
+  else if (topic == lid_topic) kind = "lidar";
+  else throw std::runtime_error("parity direct unexpected topic: " + topic);
+  SHA256_CTX sha_ctx;
+  SHA256_Init(&sha_ctx);
+  SHA256_Update(&sha_ctx, topic.data(), topic.size());
+  const char topic_nul = '\0';
+  SHA256_Update(&sha_ctx, &topic_nul, 1);
+  if (size) SHA256_Update(&sha_ctx, bytes, size);
+  std::array<unsigned char, SHA256_DIGEST_LENGTH> sha_digest{};
+  SHA256_Final(sha_digest.data(), &sha_ctx);
+  const std::string sha = fast_livo_parity::hexDigest(
+      sha_digest.data(), sha_digest.size());
+  parityInputTrace("bag", kind.c_str(), static_cast<double>(message->time_stamp) * 1e-9,
+                   size, sha, parity_direct_next_index_, message->time_stamp);
+  rclcpp::SerializedMessage serialized(size);
+  std::memcpy(serialized.get_rcl_serialized_message().buffer, bytes, size);
+  serialized.get_rcl_serialized_message().buffer_length = size;
+  if (kind == "imu") {
+    sensor_msgs::msg::Imu msg;
+    rclcpp::Serialization<sensor_msgs::msg::Imu>().deserialize_message(&serialized, &msg);
+    imu_cbk(std::make_shared<sensor_msgs::msg::Imu>(std::move(msg)));
+  } else if (kind == "image") {
+    sensor_msgs::msg::Image msg;
+    rclcpp::Serialization<sensor_msgs::msg::Image>().deserialize_message(&serialized, &msg);
+    img_cbk(std::make_shared<sensor_msgs::msg::Image>(std::move(msg)));
+  } else if (p_pre->lidar_type == AVIA || p_pre->lidar_type == MID360) {
+    livox_custom_msg::CustomMsg msg;
+    rclcpp::Serialization<livox_custom_msg::CustomMsg>().deserialize_message(&serialized, &msg);
+    livox_pcl_cbk(std::make_shared<livox_custom_msg::CustomMsg>(std::move(msg)));
+  } else {
+    sensor_msgs::msg::PointCloud2 msg;
+    rclcpp::Serialization<sensor_msgs::msg::PointCloud2>().deserialize_message(&serialized, &msg);
+    standard_pcl_cbk(std::make_shared<sensor_msgs::msg::PointCloud2>(std::move(msg)));
+  }
+  ++parity_direct_accepted_;
+  parity_direct_pending_.reset();
+  parity_direct_wait_since_ = std::chrono::steady_clock::now();
+  return true;
+#else
+  throw std::runtime_error("parity direct replay requires rosbag2_cpp");
+#endif
+}
+
+void LIVMapper::processImu()
 {
   // double t0 = omp_get_wtime();
 
@@ -436,6 +714,7 @@ void LIVMapper::processImu()
   state_propagat = _state;
   voxelmap_manager->state_ = _state;
   voxelmap_manager->feats_undistort_ = feats_undistort;
+  parityTrace("imu");
 
   // double t_prop = omp_get_wtime();
 
@@ -450,7 +729,9 @@ void LIVMapper::stateEstimationAndMapping()
   {
     case VIO:
       if (vio_update_en) {
+        parityTrace("vio_before");
         handleVIO();
+        parityTrace("vio_after");
       } else if (image_state_hook) {
         // _state was propagated to measures.back().vio_time by processImu().
         // Do not publish LioFrame points here: this is an image-cut state, not
@@ -542,7 +823,8 @@ void LIVMapper::handleVIO()
     }
   }
 
-  vio_manager->processFrame(LidarMeasures.measures.back().img, _pv_list, voxelmap_manager->voxel_map_, LidarMeasures.last_lio_update_time - _first_lidar_time);
+  if (vio_process_hook) vio_process_hook(*this);
+  else vio_manager->processFrame(LidarMeasures.measures.back().img, _pv_list, voxelmap_manager->voxel_map_, LidarMeasures.last_lio_update_time - _first_lidar_time);
 
   if (vio_manager->td_estimate_enable && vio_manager->td_step_pending != 0.0)
   {
@@ -599,8 +881,15 @@ void LIVMapper::handleVIO()
     pubOdomVioLidar->publish(odom_vio_lidar);
   }
 
-  publish_frame_world(pubLaserCloudFullRes, vio_manager);
-  publish_img_rgb(pubImage, vio_manager);
+  if (!parity_vio_client_) {
+    publish_frame_world(pubLaserCloudFullRes, vio_manager);
+    publish_img_rgb(pubImage, vio_manager);
+  } else if (LidarMeasures.lio_vio_flg == VIO) {
+    // publish_frame_world() consumes the LiDAR world cloud after each VIO
+    // frame. Preserve that gate even though RPC parity does not color/publish
+    // the local cloud; otherwise the next image is processed twice.
+    PointCloudXYZI().swap(*pcl_w_wait_pub);
+  }
 
   euler_cur = RotMtoEuler(_state.rot_end);
   fout_out << std::setw(20) << LidarMeasures.last_lio_update_time - _first_lidar_time << " " << euler_cur.transpose() * 57.3 << " "
@@ -742,6 +1031,24 @@ void LIVMapper::handleLIO()
     odom_lidar.pose.pose.orientation.y = q_wl.y();
     odom_lidar.pose.pose.orientation.z = q_wl.z();
     odom_lidar.pose.pose.orientation.w = q_wl.w();
+    if (parity_trace_enabled_) {
+      const int64_t stamp_ns = static_cast<int64_t>(odom_lidar.header.stamp.sec) * 1000000000LL +
+                               odom_lidar.header.stamp.nanosec;
+      const double odom_values[7] = {
+          odom_lidar.pose.pose.position.x, odom_lidar.pose.pose.position.y,
+          odom_lidar.pose.pose.position.z, odom_lidar.pose.pose.orientation.x,
+          odom_lidar.pose.pose.orientation.y, odom_lidar.pose.pose.orientation.z,
+          odom_lidar.pose.pose.orientation.w};
+      SHA256_CTX ctx;
+      SHA256_Init(&ctx);
+      SHA256_Update(&ctx, &stamp_ns, sizeof(stamp_ns));
+      SHA256_Update(&ctx, odom_values, sizeof(odom_values));
+      unsigned char digest[SHA256_DIGEST_LENGTH];
+      SHA256_Final(digest, &ctx);
+      parity_last_odom_lidar_sha256_ =
+          fast_livo_parity::hexDigest(digest, SHA256_DIGEST_LENGTH);
+      parity_odom_lidar_published_ = true;
+    }
     pubOdomAftMappedLidar->publish(odom_lidar);
   }
 
@@ -782,6 +1089,7 @@ void LIVMapper::handleLIO()
             << _state.pos_end.transpose() << " " << _state.vel_end.transpose() << " " << _state.bias_g.transpose() << " "
             << _state.bias_a.transpose() << " " << V3D(_state.inv_expo_time, 0, 0).transpose() << " " << feats_undistort->points.size() << std::endl;
 
+  parityTrace("lio_after");
   if (lio_update_hook) lio_update_hook(*this);
 }
 
@@ -838,14 +1146,65 @@ void LIVMapper::savePCD()
 void LIVMapper::run(rclcpp::Node::SharedPtr &node) 
 {
   rclcpp::Rate rate(5000);
-  while (rclcpp::ok()) 
+  if (parity_direct_enabled_ && parity_direct_preload_all_) {
+    while (!parity_direct_eof_) parityDirectPump();
+    RCLCPP_INFO(this->node->get_logger(),
+                "[parity-direct] preload complete index=%lu imu_buffer=%zu lid_buffer=%zu img_buffer=%zu",
+                static_cast<unsigned long>(parity_direct_next_index_),
+                imu_buffer.size(), lid_raw_data_buffer.size(), img_buffer.size());
+  }
+  while (rclcpp::ok())
   {
-    rclcpp::spin_some(this->node);
-    if (!sync_packages(LidarMeasures)) 
+    if (!parity_direct_enabled_) rclcpp::spin_some(this->node);
+    if (parity_preload_enabled_ && parity_sequence_ == 0 &&
+        (parity_recv_lidar_.load() < parity_preload_lidar_ ||
+         parity_recv_imu_.load() < parity_preload_imu_ ||
+         parity_recv_image_.load() < parity_preload_image_))
     {
+      static int parity_wait_log = 0;
+      if ((parity_wait_log++ % 200) == 0) {
+        RCLCPP_INFO(this->node->get_logger(),
+                    "[parity] preload lidar=%d/%d imu=%d/%d image=%d/%d",
+                    parity_recv_lidar_.load(), parity_preload_lidar_,
+                    parity_recv_imu_.load(), parity_preload_imu_,
+                    parity_recv_image_.load(), parity_preload_image_);
+      }
       rate.sleep();
       continue;
     }
+    if (!sync_packages(LidarMeasures))
+    {
+      if (parity_direct_enabled_) {
+        const bool fed = parityDirectPump();
+        if (!fed && parity_direct_eof_) {
+          const uint64_t queue_size = imu_buffer.size() + lid_raw_data_buffer.size() +
+              lid_header_time_buffer.size() + img_buffer.size() + img_time_buffer.size();
+          if (queue_size == parity_direct_last_queue_size_) {
+            ++parity_direct_unchanged_syncs_;
+          } else {
+            parity_direct_unchanged_syncs_ = 0;
+            parity_direct_last_queue_size_ = queue_size;
+          }
+          if (parity_direct_unchanged_syncs_ >= 2) {
+            parityDirectFinish("COMPLETE", "bag_eof_and_sync_quiescent");
+            break;
+          }
+        }
+        if (!fed && !parity_direct_eof_) {
+          const double waited = std::chrono::duration<double>(
+              std::chrono::steady_clock::now() - parity_direct_wait_since_).count();
+          if (waited > parity_direct_stall_timeout_) {
+            parityDirectFinish("BLOCKED", "no_sync_progress_before_bag_eof");
+            throw std::runtime_error("parity direct stalled at sequence " +
+                                      std::to_string(parity_sequence_));
+          }
+        }
+      }
+      rate.sleep();
+      continue;
+    }
+    parity_guard_head_gap_ = parity_guard_tail_gap_ = parity_guard_lidar_gap_ = -1.0;
+    parityTrace("sync");
     handleFirstFrame();
 
     // ---- 坏帧护栏 ----
@@ -864,11 +1223,16 @@ void LIVMapper::run(rclcpp::Node::SharedPtr &node)
         guard_imu_tail_gap = g.lio_time - stamp2Sec(g.imu.back()->header.stamp);
       }
     }
+    if (guard_en_ && guard_flg == LIO && !LidarMeasures.measures.empty()) {
+      parity_guard_head_gap_ = guard_imu_head_gap;
+      parity_guard_tail_gap_ = guard_imu_tail_gap;
+    }
     processImu();
     bool guard_pass = true;
     if (guard_en_ && guard_flg == LIO) {
       const double lidar_gap = (guard_prev_lidar_hdr_ < 0.0 || guard_cur_lidar_hdr_ < 0.0)
           ? 0.0 : (guard_cur_lidar_hdr_ - guard_prev_lidar_hdr_);
+      parity_guard_lidar_gap_ = lidar_gap;
       guard_prev_lidar_hdr_ = guard_cur_lidar_hdr_;
       if (guard_cur_lidar_hdr_ >= 0.0 &&
           (lidar_gap > guard_frame_gap_max_ || guard_imu_head_gap > guard_imu_cover_max_ ||
@@ -893,6 +1257,7 @@ void LIVMapper::run(rclcpp::Node::SharedPtr &node)
         guard_consec_skip_ = 0;
       }
     }
+    parityTrace("guard", guard_pass ? "pass" : "skip");
     if (guard_pass) stateEstimationAndMapping();
   }
   savePCD();
@@ -1055,6 +1420,8 @@ void LIVMapper::RGBpointBodyLidarToIMU(PointType const *const pi, PointType *con
 
 void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &msg)
 {
+  parityInputTrace("recv", "lidar", stamp2Sec(msg->header.stamp), 0, "");
+  ++parity_recv_lidar_;
   if (!lidar_en) return;
   mtx_buffer.lock();
 
@@ -1078,6 +1445,8 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstShare
 
 void LIVMapper::livox_pcl_cbk(const livox_custom_msg::CustomMsg::ConstSharedPtr &msg_in)
 {
+  parityInputTrace("recv", "lidar", stamp2Sec(msg_in->header.stamp), 0, "");
+  ++parity_recv_lidar_;
   if (!lidar_en) return;
   mtx_buffer.lock();
   livox_custom_msg::CustomMsg::SharedPtr msg(new livox_custom_msg::CustomMsg(*msg_in));
@@ -1145,6 +1514,8 @@ void LIVMapper::livox_interfaces_pcl_cbk(const livox_interfaces::msg::CustomMsg:
 
 void LIVMapper::imu_cbk(const sensor_msgs::msg::Imu::ConstSharedPtr &msg_in)
 {
+  parityInputTrace("recv", "imu", stamp2Sec(msg_in->header.stamp), 0, "");
+  ++parity_recv_imu_;
   if (!imu_en) return;
 
   if (last_timestamp_lidar < 0.0) return;
@@ -1202,6 +1573,8 @@ cv::Mat LIVMapper::getImageFromMsg(const sensor_msgs::msg::Image::ConstSharedPtr
 // static int i = 0;
 void LIVMapper::img_cbk(const sensor_msgs::msg::Image::ConstSharedPtr &msg_in)
 {
+  parityInputTrace("recv", "image", stamp2Sec(msg_in->header.stamp), 0, "");
+  ++parity_recv_image_;
   if (!img_en) return;
   sensor_msgs::msg::Image::SharedPtr msg(new sensor_msgs::msg::Image(*msg_in));
   // if ((abs(stamp2Sec(msg->header.stamp) - last_timestamp_img) > 0.2 && last_timestamp_img > 0) || sync_jump_flag)
@@ -1296,6 +1669,7 @@ void LIVMapper::img_cbk(const sensor_msgs::msg::Image::ConstSharedPtr &msg_in)
 
 void LIVMapper::imageTimeCbk(const std_msgs::msg::Float64::ConstSharedPtr &msg)
 {
+  if (msg) parityInputTrace("recv", "image_time", msg->data, 0, "");
   if (!msg || !std::isfinite(msg->data)) return;
   const double image_time = msg->data;  // already raw header + img_time_offset
   if (std::abs(image_time - last_timestamp_img) < 0.001) return;
