@@ -281,6 +281,9 @@ void ImuProcess::UndistortPcl(LidarMeasureGroup &lidar_meas, StatesGroup &state_
     pcl_wait_proc.resize(lidar_meas.pcl_proc_cur->points.size());
     pcl_wait_proc = *(lidar_meas.pcl_proc_cur);
     lidar_meas.lidar_scan_index_now = 0;
+    // 上一段 VIO-only 可能留下相对旧 prop_beg 的临时位姿；当前 LIO 的
+    // 反向去畸变只能使用本段积分序列。
+    IMUpose.clear();
     IMUpose.push_back(set_pose6d(0.0, acc_s_last, angvel_last, state_inout.vel_end, state_inout.pos_end, state_inout.rot_end));
   }
 
@@ -357,8 +360,11 @@ void ImuProcess::UndistortPcl(LidarMeasureGroup &lidar_meas, StatesGroup &state_
       if (stamp2Sec(head->header.stamp) < prop_beg_time)
       {
         // printf("00 \n");
-        dt = stamp2Sec(tail->header.stamp) - last_prop_end_time;
-        offs_t = stamp2Sec(tail->header.stamp) - prop_beg_time;
+        // tail 可能是为短分段补入的 prop_end 之后的插值括号，积分必须
+        // 钳制在本次 prop_end，不能提前消费下一段时间。
+        const double seg_end_time = std::min(stamp2Sec(tail->header.stamp), prop_end_time);
+        dt = seg_end_time - last_prop_end_time;
+        offs_t = seg_end_time - prop_beg_time;
       }
       else if (i != v_imu.size() - 2)
       {
@@ -468,7 +474,17 @@ void ImuProcess::UndistortPcl(LidarMeasureGroup &lidar_meas, StatesGroup &state_
   // cout<<"[ Propagation ] output state: "<<state_inout.vel_end.transpose() <<
   // state_inout.pos_end.transpose()<<endl;
 
+  // VIO-only 段可能把 prop_end 之后的首个 IMU 样本作为插值括号传入；
+  // last_imu 只能推进到 prop_end 之前，否则下一段会重复跨过该样本。
   last_imu = v_imu.back();
+  for (auto it = v_imu.rbegin(); it != v_imu.rend(); ++it)
+  {
+    if (stamp2Sec((*it)->header.stamp) <= prop_end_time + 1e-6)
+    {
+      last_imu = *it;
+      break;
+    }
+  }
   last_prop_end_time = prop_end_time;
 
   double t1 = omp_get_wtime();
@@ -537,8 +553,11 @@ void ImuProcess::UndistortPcl(LidarMeasureGroup &lidar_meas, StatesGroup &state_
     }
     pcl_out = pcl_wait_proc;
     pcl_wait_proc.clear();
-    IMUpose.clear();
   }
+
+  // VIO 只做前向传播，不使用 IMUpose 反向去畸变；及时释放，避免连续
+  // VIO-only（扫描间隙或雷达断档）时缓存无限增长。
+  IMUpose.clear();
   // printf("[ IMU ] time forward: %lf, backward: %lf.\n", t1 - t0, omp_get_wtime() - t1);
 }
 
@@ -561,6 +580,10 @@ void ImuProcess::Process2(LidarMeasureGroup &lidar_meas, StatesGroup &stat, Poin
     // lidar_meas.last_lio_update_time = pcl_end_time;
 
     if (meas.imu.empty()) { return; };
+    // 初始化期间也逐段推进时间簿记；否则初始化完成后的第一次去畸变会沿用
+    // 未初始化/过旧的 last_prop_end_time，并使用跨多个扫描的错误点偏移。
+    lidar_meas.last_lio_update_time = pcl_end_time;
+    last_prop_end_time = pcl_end_time;
     /// The very first lidar frame
     IMU_init(meas, stat, init_iter_num);
 

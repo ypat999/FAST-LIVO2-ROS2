@@ -45,6 +45,9 @@ public:
   void processImu();
   
   bool sync_packages(LidarMeasureGroup &meas);
+  bool prepareLivoLioMeasure(LidarMeasureGroup &meas);
+  bool prepareLivoVioMeasure(LidarMeasureGroup &meas);
+  bool prepareLivoVioOnlyMeasure(LidarMeasureGroup &meas, double img_t);
   void prop_imu_once(StatesGroup &imu_prop_state, const double dt, V3D acc_avr, V3D angvel_avr);
   void imu_prop_callback();
   void transformLidar(const Eigen::Matrix3d rot, const Eigen::Vector3d t, const PointCloudXYZI::Ptr &input_cloud, PointCloudXYZI::Ptr &trans_cloud);
@@ -112,11 +115,39 @@ public:
   double guard_frame_gap_max_ = 0.2;   // 雷达帧头间隔上限（s）
   double guard_imu_cover_max_ = 0.03;  // 包窗口首/尾 IMU 缺口上限（s）
   int guard_max_consecutive_ = 9;      // 连续跳过安全阀：强制放行一帧防纯 IMU 漂移
-  double guard_cur_lidar_hdr_ = -1.0;  // 本包包含的最近雷达帧头时间（sync_packages 内更新）
-  double guard_prev_lidar_hdr_ = -1.0; // 上一个 LIO 包的最近雷达帧头时间
+  double guard_cur_lidar_hdr_ = -1.0;  // 当前雷达输入帧头时间（sync_packages 内更新）
+  double guard_cur_lidar_gap_ = 0.0;   // 本包对应的真实雷达输入帧头间隔；同扫描后续分段为 0
+  double guard_imu_head_gap_ = 1e9;    // 本包窗口首部 IMU 覆盖缺口
+  double guard_imu_tail_gap_ = 1e9;    // 本包窗口尾部 IMU 覆盖缺口
+  double guard_win_beg_ = -1.0;        // 本包传播窗口起点（诊断）
   int guard_consec_skip_ = 0;
   long guard_skip_total_ = 0;
   long guard_frame_num_ = 0;
+
+  // LIO 与 VIO 解耦：每个雷达扫描都按顺序推进，图像只是可选的后续观测。
+  double vio_max_frame_gap_ = 0.2;     // 相邻视觉帧允许的最大间隔（s），<=0 关闭
+  bool vio_pending_ = false;
+  bool vio_isolated_ = false;
+  cv::Mat vio_pending_img_;
+  double vio_pending_time_ = -1.0;
+  double vio_gap_anchor_time_ = -1.0;
+  long lio_executed_total_ = 0;
+  long vio_accepted_total_ = 0;
+  long vio_timeout_dropped_ = 0;
+  long vio_expired_dropped_ = 0;
+  long vio_guard_blocked_ = 0;
+
+  // 当前雷达扫描的未消费部分。cur_scan_cloud_ 保留驱动输出的扫描内相对时间，
+  // 构造每个 LIO 包时再换算成相对于上一次传播终点的 curvature。
+  bool scan_active_ = false;
+  PointCloudXYZI::Ptr cur_scan_cloud_;
+  double cur_scan_header_ = -1.0;
+  double cur_scan_end_ = -1.0;
+  size_t cur_scan_next_ = 0;
+  double cur_scan_real_gap_ = 0.0;
+  double last_consumed_imu_t_ = -1.0;
+  double last_real_lidar_header_ = -1.0;
+  bool cur_scan_first_segment_ = false;
 
   int pub_scan_num = 1;
 
@@ -168,6 +199,7 @@ public:
   // drainage so they survive measures.clear() before handleVIO runs.
   sensor_msgs::msg::Imu rs_imu_prev;
   sensor_msgs::msg::Imu rs_imu_next;
+  sensor_msgs::msg::Imu::ConstSharedPtr rs_imu_next_ptr;
   double rs_imu_prev_t = -1.0;
   double rs_imu_next_t = -1.0;
   deque<PointCloudXYZI::Ptr> lid_raw_data_buffer;

@@ -33,6 +33,7 @@ LIVMapper::LIVMapper(rclcpp::Node::SharedPtr &node, std::string node_name)
   loadVoxelConfig(this->node, voxel_config);
 
   visual_sub_map.reset(new PointCloudXYZI());
+  cur_scan_cloud_.reset(new PointCloudXYZI());
   feats_undistort.reset(new PointCloudXYZI());
   feats_down_body.reset(new PointCloudXYZI());
   feats_down_world.reset(new PointCloudXYZI());
@@ -65,6 +66,7 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
   this->node->declare_parameter<bool>("vio.inverse_composition_en", false);
   this->node->declare_parameter<int>("vio.max_iterations", 5);
   this->node->declare_parameter<int>("vio.img_point_cov", 100);
+  this->node->declare_parameter<double>("vio.max_frame_gap", 0.2);
   this->node->declare_parameter<double>("vio.visual_map_window_sec", 0.0);
 
   this->node->declare_parameter<bool>("vio.raycast_en", false);
@@ -143,6 +145,7 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
   this->node->get_parameter("vio.inverse_composition_en", inverse_composition_en);
   this->node->get_parameter("vio.max_iterations", max_iterations);
   this->node->get_parameter("vio.img_point_cov", IMG_POINT_COV);
+  this->node->get_parameter("vio.max_frame_gap", vio_max_frame_gap_);
   this->node->get_parameter("vio.visual_map_window_sec", visual_map_window_sec);
 
   this->node->get_parameter("vio.raycast_en", raycast_en);
@@ -214,7 +217,12 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
 
 void LIVMapper::initializeComponents(rclcpp::Node::SharedPtr &node) 
 {
-  downSizeFilterSurf.setLeafSize(filter_size_surf_min, filter_size_surf_min, filter_size_surf_min);
+  // filter_size_surf <= 0 表示不做体素降采样：LIO 与着色都直接用去畸变原始点。
+  if (filter_size_surf_min > 0.0) {
+    downSizeFilterSurf.setLeafSize(filter_size_surf_min, filter_size_surf_min, filter_size_surf_min);
+  } else {
+    std::cout << "[ Init ] filter_size_surf<=0，跳过体素降采样，使用原始点云" << std::endl;
+  }
   
   // extrinT.assign({0.04165, 0.02326, -0.0284});
   // extrinR.assign({1, 0, 0, 0, 1, 0, 0, 0, 1});
@@ -419,9 +427,12 @@ void LIVMapper::handleVIO()
             << _state.pos_end.transpose() << " " << _state.vel_end.transpose() << " " << _state.bias_g.transpose() << " "
             << _state.bias_a.transpose() << " " << V3D(_state.inv_expo_time, 0, 0).transpose() << std::endl;
     
-  if (pcl_w_wait_pub->empty() || (pcl_w_wait_pub == nullptr)) 
+  // pcl_w_wait_pub 在每次 VIO 发布后会清空；LIO 与 VIO 解耦后，不能用它
+  // 判断是否还有可供投影的雷达点。_pv_list 是最近一次成功 LIO 的点列表，
+  // VIO-only（扫描间隙）和连续 VIO 都依赖它。
+  if (_pv_list.empty())
   {
-    std::cout << "[ VIO ] No point!!!" << std::endl;
+    std::cout << "[ VIO ] No LiDAR points available for projection!!!" << std::endl;
     return;
   }
     
@@ -489,7 +500,19 @@ void LIVMapper::handleVIO()
     }
   }
 
-  vio_manager->processFrame(LidarMeasures.measures.back().img, _pv_list, voxelmap_manager->voxel_map_, LidarMeasures.last_lio_update_time - _first_lidar_time);
+  // 扫描间隙的 VIO-only 没有新的 LIO 世界点；用当前传播位姿更新最近一次
+  // LIO 点的世界坐标。point_b/point_i 与列表顺序保持不变，供后续 LIO 复用。
+  if (LidarMeasures.measures.back().lio_time < LidarMeasures.last_lio_update_time - 1e-6)
+  {
+    for (auto &pv : _pv_list)
+    {
+      const V3D p_imu = extR * pv.point_b + extT;
+      pv.point_w = _state.rot_end * p_imu + _state.pos_end;
+    }
+  }
+
+  ++vio_accepted_total_;
+  vio_manager->processFrame(LidarMeasures.measures.back().img, _pv_list, voxelmap_manager->voxel_map_, LidarMeasures.measures.back().vio_time - _first_lidar_time);
 
   if (vio_manager->td_estimate_enable && vio_manager->td_step_pending != 0.0)
   {
@@ -570,8 +593,13 @@ void LIVMapper::handleLIO()
 
   double t0 = omp_get_wtime();
 
-  downSizeFilterSurf.setInputCloud(feats_undistort);
-  downSizeFilterSurf.filter(*feats_down_body);
+  if (filter_size_surf_min > 0.0) {
+    downSizeFilterSurf.setInputCloud(feats_undistort);
+    downSizeFilterSurf.filter(*feats_down_body);
+  } else {
+    // 不降采样：直接使用去畸变原始点，保证着色输入为全量点
+    *feats_down_body = *feats_undistort;
+  }
   
   double t_down = omp_get_wtime();
 
@@ -654,7 +682,7 @@ void LIVMapper::handleLIO()
     voxelmap_manager->mapSliding();
   }
   
-  PointCloudXYZI::Ptr laserCloudFullRes(dense_map_en ? feats_undistort : feats_down_body);
+  PointCloudXYZI::Ptr laserCloudFullRes((dense_map_en || filter_size_surf_min <= 0.0) ? feats_undistort : feats_down_body);
   int size = laserCloudFullRes->points.size();
   PointCloudXYZI::Ptr laserCloudWorld(new PointCloudXYZI(size, 1));
 
@@ -800,21 +828,15 @@ void LIVMapper::run(rclcpp::Node::SharedPtr &node)
     // 跳过的包只丢 EKF 观测与建图，IMU 预传播照常推进（时间簿记不变）。
     ++guard_frame_num_;
     const EKF_STATE guard_flg = LidarMeasures.lio_vio_flg;
-    double guard_imu_head_gap = 1e9, guard_imu_tail_gap = 1e9;
-    if (guard_en_ && guard_flg == LIO && !LidarMeasures.measures.empty()) {
-      const MeasureGroup &g = LidarMeasures.measures.back();
-      const double win_beg = LidarMeasures.last_lio_update_time;
-      if (!g.imu.empty()) {
-        guard_imu_head_gap = stamp2Sec(g.imu.front()->header.stamp) - win_beg;
-        guard_imu_tail_gap = g.lio_time - stamp2Sec(g.imu.back()->header.stamp);
-      }
-    }
+    const bool guard_was_initializing = p_imu->imu_need_init;
+    const double guard_imu_head_gap = guard_imu_head_gap_;
+    const double guard_imu_tail_gap = guard_imu_tail_gap_;
     processImu();
     bool guard_pass = true;
-    if (guard_en_ && guard_flg == LIO) {
-      const double lidar_gap = (guard_prev_lidar_hdr_ < 0.0 || guard_cur_lidar_hdr_ < 0.0)
-          ? 0.0 : (guard_cur_lidar_hdr_ - guard_prev_lidar_hdr_);
-      guard_prev_lidar_hdr_ = guard_cur_lidar_hdr_;
+    if (guard_en_ && guard_flg == LIO && !guard_was_initializing && !p_imu->imu_need_init) {
+      // cur_scan_real_gap_ 只在新雷达扫描的第一段非零；同扫描按图像切分
+      // 的后续段不构成雷达丢帧，缺图也不会再制造跨扫描长窗口。
+      const double lidar_gap = guard_cur_lidar_gap_;
       if (guard_cur_lidar_hdr_ >= 0.0 &&
           (lidar_gap > guard_frame_gap_max_ || guard_imu_head_gap > guard_imu_cover_max_ ||
            guard_imu_tail_gap > guard_imu_cover_max_)) {
@@ -830,15 +852,42 @@ void LIVMapper::run(rclcpp::Node::SharedPtr &node)
                       guard_max_consecutive_, guard_skip_total_);
         } else if (guard_consec_skip_ == 1 || guard_skip_total_ % 20 == 0) {
           RCLCPP_WARN(this->node->get_logger(),
-                      "[Guard] skip untrusted frame: lidar_gap=%.1f ms, imu_head_gap=%.1f ms, imu_tail_gap=%.1f ms, consec=%d, total_skipped=%ld",
+                      "[Guard] skip untrusted frame: lidar_gap=%.1f ms, imu_head_gap=%.1f ms, imu_tail_gap=%.1f ms, consec=%d, total_skipped=%ld, win=[%.6f,%.6f], last_imu=%.6f, imu_n=%zu",
                       lidar_gap * 1000.0, guard_imu_head_gap * 1000.0,
-                      guard_imu_tail_gap * 1000.0, guard_consec_skip_, guard_skip_total_);
+                      guard_imu_tail_gap * 1000.0, guard_consec_skip_, guard_skip_total_,
+                      guard_win_beg_, LidarMeasures.measures.back().lio_time,
+                      last_consumed_imu_t_, LidarMeasures.measures.back().imu.size());
         }
       } else {
         guard_consec_skip_ = 0;
       }
     }
-    if (guard_pass) stateEstimationAndMapping();
+    if (guard_pass)
+    {
+      stateEstimationAndMapping();
+      if (guard_flg == LIO)
+      {
+        ++lio_executed_total_;
+        vio_isolated_ = false;
+        if (lio_executed_total_ % 100 == 0)
+        {
+          RCLCPP_INFO(this->node->get_logger(),
+                      "[Sync] LIO=%ld VIO accepted=%ld timeout_drop=%ld expired_drop=%ld guard_block=%ld guard_skip=%ld",
+                      lio_executed_total_, vio_accepted_total_, vio_timeout_dropped_,
+                      vio_expired_dropped_, vio_guard_blocked_, guard_skip_total_);
+        }
+      }
+    }
+    else if (guard_flg == LIO && vio_pending_)
+    {
+      // 不可信 LIO 的传播结果不能作为视觉初值；对应图像只跳过视觉观测，
+      // 不影响后续雷达扫描继续执行 LIO。
+      vio_pending_img_.release();
+      vio_pending_time_ = -1.0;
+      vio_pending_ = false;
+      vio_isolated_ = true;
+      ++vio_guard_blocked_;
+    }
   }
   savePCD();
 }
@@ -1233,11 +1282,317 @@ void LIVMapper::img_cbk(const sensor_msgs::msg::Image::ConstSharedPtr &msg_in)
   sig_buffer.notify_all();
 }
 
+bool LIVMapper::prepareLivoVioMeasure(LidarMeasureGroup &meas)
+{
+  if (!vio_pending_) return false;
+
+  if (vio_pending_time_ < meas.last_lio_update_time - 1e-6)
+  {
+    ++vio_expired_dropped_;
+    vio_pending_img_.release();
+    vio_pending_ = false;
+    return false;
+  }
+
+  struct MeasureGroup m;
+  m.vio_time = vio_pending_time_;
+  m.lio_time = meas.last_lio_update_time;
+  m.img = vio_pending_img_;
+  meas.measures.clear();
+  meas.measures.push_back(m);
+
+  vio_pending_img_.release();
+  vio_pending_time_ = -1.0;
+  vio_pending_ = false;
+  vio_gap_anchor_time_ = m.vio_time;
+  meas.lio_vio_flg = VIO;
+  return true;
+}
+
+bool LIVMapper::prepareLivoVioOnlyMeasure(LidarMeasureGroup &meas, double img_t)
+{
+  if (img_t <= meas.last_lio_update_time + 1e-6) return false;
+  if (imu_en && (imu_buffer.empty() || stamp2Sec(imu_buffer.back()->header.stamp) < img_t - 1e-6))
+    return false;
+
+  const double prop_beg = meas.last_lio_update_time;
+  struct MeasureGroup m;
+  m.vio_time = img_t;
+  m.lio_time = prop_beg;
+  m.img = img_buffer.front();
+  double last_dequeued_imu_t = last_consumed_imu_t_;
+  rs_imu_prev_t = last_consumed_imu_t_;
+  rs_imu_next_t = -1.0;
+
+  while (!imu_buffer.empty())
+  {
+    const double imu_t = stamp2Sec(imu_buffer.front()->header.stamp);
+    if (imu_t > img_t)
+    {
+      rs_imu_next = *imu_buffer.front();
+      rs_imu_next_ptr = imu_buffer.front();
+      rs_imu_next_t = imu_t;
+      break;
+    }
+    if (imu_t > prop_beg + 1e-9) m.imu.push_back(imu_buffer.front());
+    rs_imu_prev = *imu_buffer.front();
+    rs_imu_prev_t = imu_t;
+    last_dequeued_imu_t = imu_t;
+    imu_buffer.pop_front();
+  }
+  if (last_dequeued_imu_t >= 0.0 && last_dequeued_imu_t <= img_t + 1e-6)
+    last_consumed_imu_t_ = last_dequeued_imu_t;
+  // 把边界后的首个 IMU 样本作为插值括号传给 UndistortPcl；它仍留在
+  // imu_buffer 中，下一段会再次使用，不能视为已消费。
+  if (rs_imu_next_t > img_t) m.imu.push_back(rs_imu_next_ptr);
+
+  img_buffer.pop_front();
+  img_time_buffer.pop_front();
+  meas.measures.clear();
+  meas.measures.push_back(m);
+  meas.lio_vio_flg = VIO;
+  vio_gap_anchor_time_ = img_t;
+  return true;
+}
+
+bool LIVMapper::prepareLivoLioMeasure(LidarMeasureGroup &meas)
+{
+  std::lock_guard<std::mutex> lock(mtx_buffer);
+  const double prop_beg = meas.last_lio_update_time;
+  const double rs_bulk_shift = rolling_shutter_enable ? (0.5 - rs_anchor_factor) * rs_tr_readout : 0.0;
+
+  // 先清理已经落后于传播状态的图像，以及跨越大缺口的视觉帧。超时后以被丢
+  // 图像的时间重新武装，保证连续缺图后的下一张新图能够重新尝试 VIO。
+  while (!img_time_buffer.empty())
+  {
+    const double img_t = img_time_buffer.front() + exposure_time_init + rs_bulk_shift;
+    if (vio_isolated_)
+    {
+      img_buffer.pop_front();
+      img_time_buffer.pop_front();
+      vio_gap_anchor_time_ = img_t;
+      ++vio_guard_blocked_;
+      continue;
+    }
+    if (prop_beg >= 0.0 && img_t <= prop_beg + 1e-6)
+    {
+      img_buffer.pop_front();
+      img_time_buffer.pop_front();
+      ++vio_expired_dropped_;
+      continue;
+    }
+    if (vio_max_frame_gap_ > 0.0 && vio_gap_anchor_time_ >= 0.0 &&
+        img_t - vio_gap_anchor_time_ > vio_max_frame_gap_ + 1e-6)
+    {
+      const double gap = img_t - vio_gap_anchor_time_;
+      img_buffer.pop_front();
+      img_time_buffer.pop_front();
+      vio_gap_anchor_time_ = img_t;
+      ++vio_timeout_dropped_;
+      if (vio_timeout_dropped_ == 1 || vio_timeout_dropped_ % 20 == 0)
+      {
+        RCLCPP_WARN(this->node->get_logger(),
+                    "[VIO] drop timeout image: gap=%.1f ms > %.1f ms, total=%ld, lio_t=%.6f",
+                    gap * 1000.0, vio_max_frame_gap_ * 1000.0,
+                    vio_timeout_dropped_, prop_beg);
+      }
+      continue;
+    }
+    break;
+  }
+
+  if (!scan_active_ && lid_raw_data_buffer.empty())
+  {
+    // 下一雷达帧头未知时，不能把状态传播到任意未来图像：那张图可能
+    // 晚于即将到达的扫描终点，导致随后 LIO 时间回退。此处等待下一扫描；
+    // 已知下一帧头后的扫描间隙由下面的 VIO-only 分支处理。
+    return false;
+  }
+
+  if (!scan_active_)
+  {
+    cur_scan_cloud_ = lid_raw_data_buffer.front();
+    cur_scan_header_ = lid_header_time_buffer.front();
+    lid_raw_data_buffer.pop_front();
+    lid_header_time_buffer.pop_front();
+    cur_scan_next_ = 0;
+    cur_scan_end_ = cur_scan_header_;
+    cur_scan_real_gap_ = last_real_lidar_header_ < 0.0 ? 0.0 : cur_scan_header_ - last_real_lidar_header_;
+    last_real_lidar_header_ = cur_scan_header_;
+
+    if (!cur_scan_cloud_ || cur_scan_cloud_->empty())
+    {
+      scan_active_ = false;
+      RCLCPP_WARN(this->node->get_logger(), "[ LIO ] empty LiDAR scan skipped at %.6f", cur_scan_header_);
+      return false;
+    }
+
+    std::sort(cur_scan_cloud_->points.begin(), cur_scan_cloud_->points.end(), time_list);
+    cur_scan_end_ = cur_scan_header_ + cur_scan_cloud_->points.back().curvature / 1000.0;
+    scan_active_ = true;
+    cur_scan_first_segment_ = true;
+  }
+
+  // 图像时间位于当前扫描内时，以图像时刻为边界；否则先处理到扫描终点。
+  double boundary = cur_scan_end_;
+  bool has_image_boundary = false;
+  if (!img_time_buffer.empty())
+  {
+    const double img_t = img_time_buffer.front() + exposure_time_init + rs_bulk_shift;
+    if (!p_imu->imu_need_init && !_pv_list.empty() && img_t > prop_beg + 1e-6 && img_t < cur_scan_header_ - 1e-6)
+    {
+      // 上一扫描已结束、下一扫描尚未开始：先做纯 IMU 传播 + VIO，不阻塞
+      // 后续雷达扫描，也不制造空的 LIO 点段。
+      return prepareLivoVioOnlyMeasure(meas, img_t);
+    }
+    if (!p_imu->imu_need_init && img_t <= cur_scan_end_ + 1e-6 && img_t > prop_beg + 1e-6)
+    {
+      boundary = std::min(img_t, cur_scan_end_);
+      if (boundary >= cur_scan_end_ - 1e-6) boundary = cur_scan_end_;
+      has_image_boundary = true;
+    }
+  }
+
+  // cur_scan_next_ 是唯一的消费位置；不要按 prop_beg 再跳过同时间戳点，
+  // 否则帧头/图像边界上的点可能被误删或重复加入。
+  if (cur_scan_next_ >= cur_scan_cloud_->size())
+  {
+    scan_active_ = false;
+    return false;
+  }
+
+  // 图像早于当前扫描的下一个待处理点时，本次没有可放入 LIO 的点段。
+  // 先在该图像时刻做 IMU+VIO，再从原索引继续扫描，不能因此丢弃图像或
+  // 把传播终点倒退。
+  if (has_image_boundary)
+  {
+    const double next_pt_t = cur_scan_header_ + cur_scan_cloud_->points[cur_scan_next_].curvature / 1000.0;
+    if (next_pt_t > boundary + 1e-7 && !_pv_list.empty())
+      return prepareLivoVioOnlyMeasure(meas, boundary);
+    if (next_pt_t > boundary + 1e-7)
+    {
+      // 首个 LIO 尚未建立 _pv_list：先处理完整扫描，图像留待过期清理。
+      boundary = cur_scan_end_;
+      has_image_boundary = false;
+    }
+  }
+
+  if (boundary <= prop_beg + 1e-6)
+  {
+    RCLCPP_ERROR(this->node->get_logger(),
+                 "[Sync] non-forward LIO boundary avoided: beg=%.6f end=%.6f scan=[%.6f,%.6f]",
+                 prop_beg, boundary, cur_scan_header_, cur_scan_end_);
+    scan_active_ = false;
+    return false;
+  }
+
+  if (imu_en)
+  {
+    if (imu_buffer.empty() || stamp2Sec(imu_buffer.back()->header.stamp) < boundary - 1e-6)
+    {
+      return false;
+    }
+  }
+
+  struct MeasureGroup m;
+  m.lio_time = boundary;
+  m.imu.clear();
+  double first_new_imu_t = -1.0;
+  double last_dequeued_imu_t = last_consumed_imu_t_;
+  rs_imu_prev_t = last_consumed_imu_t_;
+  rs_imu_next_t = -1.0;
+  while (!imu_buffer.empty())
+  {
+    const double imu_t = stamp2Sec(imu_buffer.front()->header.stamp);
+    if (imu_t > boundary)
+    {
+      rs_imu_next = *imu_buffer.front();
+      rs_imu_next_ptr = imu_buffer.front();
+      rs_imu_next_t = imu_t;
+      break;
+    }
+    if (imu_t > prop_beg + 1e-9)
+    {
+      if (first_new_imu_t < 0.0) first_new_imu_t = imu_t;
+      m.imu.push_back(imu_buffer.front());
+    }
+    rs_imu_prev = *imu_buffer.front();
+    rs_imu_prev_t = imu_t;
+    last_dequeued_imu_t = imu_t;
+    imu_buffer.pop_front();
+  }
+  // 与 VIO-only 相同，边界后的首个样本只作为积分括号，仍保留在队列中。
+  if (!p_imu->imu_need_init && rs_imu_next_t > boundary) m.imu.push_back(rs_imu_next_ptr);
+
+  guard_cur_lidar_hdr_ = cur_scan_header_;
+  guard_win_beg_ = prop_beg;
+  guard_cur_lidar_gap_ = cur_scan_first_segment_ ? cur_scan_real_gap_ : 0.0;
+  guard_imu_head_gap_ = first_new_imu_t >= 0.0 ? first_new_imu_t - prop_beg
+                                                : (rs_imu_next_t >= 0.0 ? rs_imu_next_t - prop_beg : 1e9);
+  guard_imu_tail_gap_ = last_dequeued_imu_t >= 0.0 ? boundary - last_dequeued_imu_t : 1e9;
+  if (last_dequeued_imu_t >= 0.0 && last_dequeued_imu_t <= boundary + 1e-6)
+    last_consumed_imu_t_ = last_dequeued_imu_t;
+
+  PointCloudXYZI().swap(*meas.pcl_proc_cur);
+  meas.pcl_proc_cur->reserve(cur_scan_cloud_->size() - cur_scan_next_);
+  const size_t segment_begin = cur_scan_next_;
+  while (cur_scan_next_ < cur_scan_cloud_->size())
+  {
+    const PointType &src = cur_scan_cloud_->points[cur_scan_next_];
+    const double pt_t = cur_scan_header_ + src.curvature / 1000.0;
+    if (pt_t > boundary + 1e-7) break;
+
+    PointType pt = src;
+    if (prop_beg >= 0.0)
+    {
+      // 无论是否启用 IMU，后续处理都以 meas.lidar_frame_beg_time=prop_beg
+      // 解释 curvature，因此每个分段都要重算相对偏移。
+      pt.curvature = static_cast<float>((pt_t - prop_beg) * 1000.0);
+    }
+    meas.pcl_proc_cur->points.push_back(pt);
+    ++cur_scan_next_;
+  }
+
+  if (meas.pcl_proc_cur->empty())
+  {
+    // 正常情况下已由上面的扫描首点检查避免；保留防御，绝不执行空 LIO。
+    cur_scan_next_ = segment_begin;
+    return false;
+  }
+
+  meas.lidar = meas.pcl_proc_cur;
+  meas.lidar_frame_beg_time = prop_beg >= 0.0 ? prop_beg : cur_scan_header_;
+  meas.lidar_frame_end_time = boundary;
+  meas.lio_vio_flg = LIO;
+  meas.measures.clear();
+  meas.measures.push_back(m);
+  lidar_pushed = true;
+
+  if (has_image_boundary)
+  {
+    vio_pending_img_ = img_buffer.front();
+    vio_pending_time_ = boundary;
+    vio_pending_ = true;
+    img_buffer.pop_front();
+    img_time_buffer.pop_front();
+  }
+
+  if (cur_scan_next_ >= cur_scan_cloud_->size()) scan_active_ = false;
+  cur_scan_first_segment_ = false;
+  return true;
+}
+
 bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
 {
-  if (lid_raw_data_buffer.empty() && lidar_en) return false;
-  if (img_buffer.empty() && img_en) return false;
-  if (imu_buffer.empty() && imu_en) return false;
+  if (lid_raw_data_buffer.empty() && !scan_active_ && !vio_pending_ && lidar_en &&
+      (slam_mode_ != LIVO || img_buffer.empty())) return false;
+  // LIVO 下图像是可选观测，不能因 img/imu 队列为空阻塞雷达；IMU 是否覆盖
+  // 当前 LIO 边界由 prepareLivoLioMeasure 单独判断。
+  if (slam_mode_ != LIVO)
+  {
+    if (img_buffer.empty() && img_en) return false;
+    if (imu_buffer.empty() && imu_en) return false;
+  }
 
   switch (slam_mode_)
   {
@@ -1292,162 +1647,21 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
 
   case LIVO:
   {
-    /*** For LIVO mode, the time of LIO update is set to be the same as VIO, LIO
-     * first than VIO imediatly ***/
-    EKF_STATE last_lio_vio_flg = meas.lio_vio_flg;
-    // double t0 = omp_get_wtime();
-    switch (last_lio_vio_flg)
+    // 初始化时间取首个雷达帧头；之后 last_lio_update_time 只随已处理边界前进。
+    if (meas.last_lio_update_time < 0.0)
     {
-    // double img_capture_time = meas.lidar_frame_beg_time + exposure_time_init;
-    case WAIT:
-    case VIO:
-    {
-      // printf("!!! meas.lio_vio_flg: %d \n", meas.lio_vio_flg);
-      const double rs_bulk_shift = rolling_shutter_enable ? (0.5 - rs_anchor_factor) * rs_tr_readout : 0.0;
-      double img_capture_time = img_time_buffer.front() + exposure_time_init + rs_bulk_shift;
-      /*** has img topic, but img topic timestamp larger than lidar end time,
-       * process lidar topic. After LIO update, the meas.lidar_frame_end_time
-       * will be refresh. ***/
-      if (meas.last_lio_update_time < 0.0) meas.last_lio_update_time = lid_header_time_buffer.front();
-      // printf("[ Data Cut ] wait \n");
-      // printf("[ Data Cut ] last_lio_update_time: %lf \n",
-      // meas.last_lio_update_time);
-
-      double lid_newest_time = lid_header_time_buffer.back() + lid_raw_data_buffer.back()->points.back().curvature / double(1000);
-      double imu_newest_time = stamp2Sec(imu_buffer.back()->header.stamp);
-
-      if (img_capture_time < meas.last_lio_update_time + 0.00001)
-      {
-        img_buffer.pop_front();
-        img_time_buffer.pop_front();
-        RCLCPP_ERROR(this->node->get_logger(), "[ Data Cut ] Throw one image frame! \n");
-        return false;
-      }
-
-      if (img_capture_time > lid_newest_time || img_capture_time > imu_newest_time)
-      {
-        // RCLCPP_ERROR(this->node->get_logger(), "lost first camera frame");
-        // printf("img_capture_time, lid_newest_time, imu_newest_time: %lf , %lf
-        // , %lf \n", img_capture_time, lid_newest_time, imu_newest_time);
-        return false;
-      }
-
-      struct MeasureGroup m;
-
-      // printf("[ Data Cut ] LIO \n");
-      // printf("[ Data Cut ] img_capture_time: %lf \n", img_capture_time);
-      m.imu.clear();
-      m.lio_time = img_capture_time;
-      mtx_buffer.lock();
-      rs_imu_prev_t = -1.0;
-      rs_imu_next_t = -1.0;
-      while (!imu_buffer.empty())
-      {
-        if (stamp2Sec(imu_buffer.front()->header.stamp) > m.lio_time)
-        {
-          rs_imu_next = *imu_buffer.front();
-          rs_imu_next_t = stamp2Sec(imu_buffer.front()->header.stamp);
-          break;
-        }
-
-        if (stamp2Sec(imu_buffer.front()->header.stamp) > meas.last_lio_update_time) m.imu.push_back(imu_buffer.front());
-
-        rs_imu_prev = *imu_buffer.front();
-        rs_imu_prev_t = stamp2Sec(imu_buffer.front()->header.stamp);
-
-        imu_buffer.pop_front();
-        // printf("[ Data Cut ] imu time: %lf \n",
-        // stamp2Sec(imu_buffer.front()->header.stamp));
-      }
-      mtx_buffer.unlock();
-      sig_buffer.notify_all();
-
-      *(meas.pcl_proc_cur) = *(meas.pcl_proc_next);
-      PointCloudXYZI().swap(*meas.pcl_proc_next);
-
-      int lid_frame_num = lid_raw_data_buffer.size();
-      int max_size = meas.pcl_proc_cur->size() + 24000 * lid_frame_num;
-      meas.pcl_proc_cur->reserve(max_size);
-      meas.pcl_proc_next->reserve(max_size);
-      // deque<PointCloudXYZI::Ptr> lidar_buffer_tmp;
-
-      while (!lid_raw_data_buffer.empty())
-      {
-        if (lid_header_time_buffer.front() > img_capture_time) break;
-        auto pcl(lid_raw_data_buffer.front()->points);
-        double frame_header_time(lid_header_time_buffer.front());
-        guard_cur_lidar_hdr_ = frame_header_time; // 坏帧护栏：最后一次覆盖即本包最近雷达帧头
-        float max_offs_time_ms = (m.lio_time - frame_header_time) * 1000.0f;
-
-        for (int i = 0; i < pcl.size(); i++)
-        {
-          auto pt = pcl[i];
-          if (pcl[i].curvature < max_offs_time_ms)
-          {
-            pt.curvature += (frame_header_time - meas.last_lio_update_time) * 1000.0f;
-            meas.pcl_proc_cur->points.push_back(pt);
-          }
-          else
-          {
-            pt.curvature += (frame_header_time - m.lio_time) * 1000.0f;
-            meas.pcl_proc_next->points.push_back(pt);
-          }
-        }
-        lid_raw_data_buffer.pop_front();
-        lid_header_time_buffer.pop_front();
-      }
-
-      meas.measures.push_back(m);
-      meas.lio_vio_flg = LIO;
-      // meas.last_lio_update_time = m.lio_time;
-      // printf("!!! meas.lio_vio_flg: %d \n", meas.lio_vio_flg);
-      // printf("[ Data Cut ] pcl_proc_cur number: %d \n", meas.pcl_proc_cur
-      // ->points.size()); printf("[ Data Cut ] LIO process time: %lf \n",
-      // omp_get_wtime() - t0);
-      return true;
+      std::lock_guard<std::mutex> lock(mtx_buffer);
+      if (lid_header_time_buffer.empty()) return false;
+      meas.last_lio_update_time = lid_header_time_buffer.front();
     }
 
-    case LIO:
+    // LIO 后只有在本次边界确实有待处理图像时才插入 VIO；否则直接推进
+    // 下一段雷达，无图不会阻塞 LIO，也不会强制消费另一张未来图像。
+    if (meas.lio_vio_flg == LIO && vio_pending_)
     {
-      const double rs_bulk_shift = rolling_shutter_enable ? (0.5 - rs_anchor_factor) * rs_tr_readout : 0.0;
-      double img_capture_time = img_time_buffer.front() + exposure_time_init + rs_bulk_shift;
-      meas.lio_vio_flg = VIO;
-      // printf("[ Data Cut ] VIO \n");
-      meas.measures.clear();
-      double imu_time = stamp2Sec(imu_buffer.front()->header.stamp);
-
-      struct MeasureGroup m;
-      m.vio_time = img_capture_time;
-      m.lio_time = meas.last_lio_update_time;
-      m.img = img_buffer.front();
-      mtx_buffer.lock();
-      // while ((!imu_buffer.empty() && (imu_time < img_capture_time)))
-      // {
-      //   imu_time = stamp2Sec(imu_buffer.front()->header.stamp);
-      //   if (imu_time > img_capture_time) break;
-      //   m.imu.push_back(imu_buffer.front());
-      //   imu_buffer.pop_front();
-      //   printf("[ Data Cut ] imu time: %lf \n",
-      //   stamp2Sec(imu_buffer.front()->header.stamp));
-      // }
-      img_buffer.pop_front();
-      img_time_buffer.pop_front();
-      mtx_buffer.unlock();
-      sig_buffer.notify_all();
-      meas.measures.push_back(m);
-      lidar_pushed = false; // after VIO update, the _lidar_frame_end_time will be refresh.
-      // printf("[ Data Cut ] VIO process time: %lf \n", omp_get_wtime() - t0);
-      return true;
+      return prepareLivoVioMeasure(meas);
     }
-
-    default:
-    {
-      // printf("!! WRONG EKF STATE !!");
-      return false;
-    }
-      // return false;
-    }
-    break;
+    return prepareLivoLioMeasure(meas);
   }
 
   case ONLY_LO:
@@ -1548,6 +1762,12 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
         }
       }
     }
+  }
+  else if (filter_size_surf_min <= 0.0 && LidarMeasures.lio_vio_flg == LIO)
+  {
+    // 全量模式：VIO 只在部分时刻触发，LIO 扫描先缓存，等下一次 VIO 一并着色，
+    // 避免"某次 VIO 恰好只有小半个扫描可着色"导致成片丢点。
+    *pcl_wait_pub += *pcl_w_wait_pub;
   }
 
   /*** Publish Frame ***/
