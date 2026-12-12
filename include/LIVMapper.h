@@ -24,6 +24,7 @@ which is included as part of this source code package.
 #include <image_transport/image_transport.hpp>
 #include <functional>
 #include <atomic>
+#include <thread>
 #include <cstdint>
 #include <fstream>
 #include <chrono>
@@ -31,6 +32,7 @@ which is included as part of this source code package.
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <std_msgs/msg/float64.hpp>
+#include <std_msgs/msg/float64_multi_array.hpp>
 #include <vikit/camera_loader.h>
 
 class LIVMapper
@@ -106,6 +108,8 @@ public:
   bool parity_odom_lidar_published_{false};
   std::string parity_last_odom_lidar_sha256_;
   bool parity_trace_enabled_{false};
+  std::vector<int64_t> parity_visual_trace_sequences_;
+  std::string parity_visual_selection_sha_;
   bool parity_native_image_input_{false};
   bool parity_preload_enabled_{false};
   int parity_preload_lidar_{0};
@@ -135,6 +139,13 @@ public:
   std::shared_ptr<void> parity_direct_reader_;
   std::shared_ptr<void> parity_direct_pending_;
   std::chrono::steady_clock::time_point parity_direct_wait_since_;
+  std::thread parity_watchdog_thread_;
+  std::atomic<bool> parity_watchdog_stop_{true};
+  std::atomic<int64_t> parity_watch_heartbeat_ns_{0};
+  std::atomic<uint64_t> parity_watch_sequence_{0};
+  std::atomic<uint64_t> parity_watch_bag_index_{0};
+  void startParityWatchdog();
+  void stopParityWatchdog();
   template <typename T> void set_posestamp(T &out);
   template <typename T> void pointBodyToWorld(const Eigen::Matrix<T, 3, 1> &pi, Eigen::Matrix<T, 3, 1> &po);
   template <typename T> Eigen::Matrix<T, 3, 1> pointBodyToWorld(const Eigen::Matrix<T, 3, 1> &pi);
@@ -186,6 +197,10 @@ public:
   int guard_consec_skip_ = 0;
   long guard_skip_total_ = 0;
   long guard_frame_num_ = 0;
+  int guard_batch_count_ = 0;
+  double guard_batch_first_hdr_ = -1.0;
+  double guard_batch_prev_hdr_ = -1.0;
+  double guard_batch_inner_max_gap_ = 0.0;
 
   int pub_scan_num = 1;
 
@@ -197,6 +212,8 @@ public:
   double latest_ekf_time;
   nav_msgs::msg::Odometry imu_prop_odom;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pubImuPropOdom;
+  rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr pubImuPropMeta;
+  uint64_t imu_posterior_seq_{0};
   double imu_time_offset = 0.0;
   double lidar_time_offset = 0.0;
 

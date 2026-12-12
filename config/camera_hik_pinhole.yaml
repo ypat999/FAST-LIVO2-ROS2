@@ -1,0 +1,19 @@
+/**:
+  ros__parameters:
+    # vikit camera_loader 从 parameter_blackboard 节点读取这些参数
+    cam_model: Pinhole
+    cam_width: 1280
+    cam_height: 1024
+    scale: 1.0
+    # 2026-12-02 棋盘重标定（8x6 内角点, 0.08m, 27/28 图, RMS 0.281px）
+    cam_fx: 7.1160906671750000e+02
+    cam_fy: 7.1133517598050000e+02
+    cam_cx: 6.4643864786950000e+02
+    cam_cy: 4.9102115257440000e+02
+    # 注意：U-AMC 的 PinholeCamera 只做针孔投影，cam_d0..d3 会被读入但不参与投影。
+    # 真正的去畸变在 LIVMapper::img_cbk 里由主参数 camera.dist_coeffs 完成，
+    # 这里保留同一组 (k1,k2,p1,p2) 仅作记录/一致性检查。
+    cam_d0: 4.9717086700000000e-02
+    cam_d1: -4.8341262900000000e-02
+    cam_d2: -1.9732120000000000e-04
+    cam_d3: -1.3450570000000000e-04

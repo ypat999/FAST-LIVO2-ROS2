@@ -11,8 +11,185 @@ which is included as part of this source code package.
 */
 
 #include "vio.h"
+#include "parity_trace.hpp"
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <iomanip>
+#include <sstream>
 
 using namespace Eigen;
+
+namespace {
+
+std::string paritySha256Final(SHA256_CTX &ctx)
+{
+  std::array<unsigned char, SHA256_DIGEST_LENGTH> digest{};
+  SHA256_Final(digest.data(), &ctx);
+  return fast_livo_parity::hexDigest(digest.data(), digest.size());
+}
+
+void parityUpdatePose(SHA256_CTX &ctx, const SE3<double> &pose)
+{
+  const Eigen::Matrix4d matrix = pose.matrix();
+  fast_livo_parity::updateMatrixSha(ctx, matrix);
+}
+
+std::string parityJsonDouble(double value)
+{
+  if (!std::isfinite(value)) return "null";
+  std::ostringstream out;
+  out << std::setprecision(std::numeric_limits<double>::max_digits10) << value;
+  return out.str();
+}
+
+// Hash only stable scalar feature metadata and a canonical patch mean. The
+// source image and full patch bytes are deliberately excluded. grad_ is not
+// initialized by Feature's constructor, so it must not be read here.
+std::string parityFeatureDigest(const Feature *feature, int patch_size_total)
+{
+  SHA256_CTX ctx;
+  SHA256_Init(&ctx);
+  const uint8_t present = feature ? 1 : 0;
+  fast_livo_parity::updateScalarSha(ctx, present);
+  if (!feature) return paritySha256Final(ctx);
+
+  const int feature_id = feature->id_;
+  const int feature_type = static_cast<int>(feature->type_);
+  const int level = feature->level_;
+  fast_livo_parity::updateScalarSha(ctx, feature_id);
+  fast_livo_parity::updateScalarSha(ctx, feature_type);
+  fast_livo_parity::updateScalarSha(ctx, level);
+  fast_livo_parity::updateMatrixSha(ctx, feature->px_);
+  fast_livo_parity::updateMatrixSha(ctx, feature->f_);
+  parityUpdatePose(ctx, feature->T_f_w_);
+  fast_livo_parity::updateScalarSha(ctx, feature->score_);
+  fast_livo_parity::updateScalarSha(ctx, feature->mean_);
+  fast_livo_parity::updateScalarSha(ctx, feature->inv_expo_time_);
+
+  uint64_t patch_count = 0;
+  double patch_mean = 0.0;
+  if (feature->patch_ && patch_size_total > 0) {
+    patch_count = static_cast<uint64_t>(patch_size_total);
+    double sum = 0.0;
+    for (int i = 0; i < patch_size_total; ++i) sum += feature->patch_[i];
+    patch_mean = sum / static_cast<double>(patch_size_total);
+  }
+  fast_livo_parity::updateScalarSha(ctx, patch_count);
+  fast_livo_parity::updateScalarSha(ctx, patch_mean);
+  return paritySha256Final(ctx);
+}
+
+struct ParityVisualPointRecord
+{
+  VOXEL_LOCATION bucket;
+  const VisualPoint *point{nullptr};
+  std::array<double, 3> position{{0.0, 0.0, 0.0}};
+  std::vector<std::string> observations;
+  std::string ref_digest;
+  std::string digest;
+};
+
+uint64_t parityDoubleBits(double value)
+{
+  static_assert(sizeof(double) == sizeof(uint64_t),
+                "unexpected double size for parity ordering");
+  uint64_t bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  return bits;
+}
+
+bool parityVisualPointLess(const ParityVisualPointRecord &a,
+                           const ParityVisualPointRecord &b)
+{
+  // Bitwise ordering is a strict total order even for NaN and signed zero.
+  for (int i = 0; i < 3; ++i) {
+    const uint64_t a_bits = parityDoubleBits(a.position[i]);
+    const uint64_t b_bits = parityDoubleBits(b.position[i]);
+    if (a_bits != b_bits) return a_bits < b_bits;
+  }
+  if (parityVisualVoxelKeyLess(a.bucket, b.bucket)) return true;
+  if (parityVisualVoxelKeyLess(b.bucket, a.bucket)) return false;
+  // No pointer tie-break: exact duplicates with identical canonical content
+  // are interchangeable in the aggregate hash.
+  return a.digest < b.digest;
+}
+
+ParityVisualPointRecord parityMakeVisualPointRecord(
+    const VOXEL_LOCATION &bucket, const VisualPoint *point,
+    int patch_size_total, uint64_t &observation_count)
+{
+  ParityVisualPointRecord record;
+  record.bucket = bucket;
+  record.point = point;
+  for (int i = 0; i < 3; ++i) record.position[i] = point->pos_[i];
+
+  SHA256_CTX ctx;
+  SHA256_Init(&ctx);
+  fast_livo_parity::updateScalarSha(ctx, bucket.x);
+  fast_livo_parity::updateScalarSha(ctx, bucket.y);
+  fast_livo_parity::updateScalarSha(ctx, bucket.z);
+  fast_livo_parity::updateScalarSha(ctx, record.position);
+  fast_livo_parity::updateMatrixSha(ctx, point->normal_);
+  fast_livo_parity::updateMatrixSha(ctx, point->previous_normal_);
+  fast_livo_parity::updateScalarSha(ctx, point->stamp_);
+
+  const uint8_t converged = point->is_converged_ ? 1 : 0;
+  const uint8_t normal_initialized = point->is_normal_initialized_ ? 1 : 0;
+  const uint8_t has_ref_patch = point->has_ref_patch_ ? 1 : 0;
+  fast_livo_parity::updateScalarSha(ctx, converged);
+  fast_livo_parity::updateScalarSha(ctx, normal_initialized);
+  fast_livo_parity::updateScalarSha(ctx, has_ref_patch);
+
+  observation_count += point->obs_.size();
+  record.observations.reserve(point->obs_.size());
+  for (const Feature *feature : point->obs_) {
+    record.observations.push_back(parityFeatureDigest(feature, patch_size_total));
+  }
+  // obs_ is a list whose insertion order is not a cross-run identity. Sort
+  // canonical observation digests while retaining duplicate observations.
+  std::sort(record.observations.begin(), record.observations.end());
+  const uint64_t obs_count = record.observations.size();
+  fast_livo_parity::updateScalarSha(ctx, obs_count);
+  for (const std::string &observation : record.observations) {
+    fast_livo_parity::updateScalarSha(ctx, observation.size());
+    fast_livo_parity::updateRawSha(ctx, observation.data(), observation.size());
+  }
+
+  // ref_patch is uninitialized by VisualPoint's ctor until first assigned.
+  // Short-circuit on has_ref_patch_ before evaluating the pointer.
+  if (point->has_ref_patch_ && point->ref_patch != nullptr) {
+    record.ref_digest = parityFeatureDigest(point->ref_patch, patch_size_total);
+  }
+  fast_livo_parity::updateScalarSha(ctx, record.ref_digest.size());
+  fast_livo_parity::updateRawSha(ctx, record.ref_digest.data(), record.ref_digest.size());
+  record.digest = paritySha256Final(ctx);
+  return record;
+}
+
+std::string parityImageContentSha256(const cv::Mat &image)
+{
+  SHA256_CTX ctx;
+  SHA256_Init(&ctx);
+  const int rows = image.rows;
+  const int cols = image.cols;
+  const int type = image.type();
+  fast_livo_parity::updateScalarSha(ctx, rows);
+  fast_livo_parity::updateScalarSha(ctx, cols);
+  fast_livo_parity::updateScalarSha(ctx, type);
+  const size_t row_bytes = image.empty()
+      ? 0
+      : static_cast<size_t>(cols) * image.elemSize();
+  for (int r = 0; r < rows; ++r) {
+    if (cols > 0) {
+      fast_livo_parity::updateRawSha(ctx, image.ptr(r), row_bytes);
+    }
+  }
+  return paritySha256Final(ctx);
+}
+
+}  // namespace
+
 VIOManager::VIOManager()
 {
   // downSizeFilter.setLeafSize(0.2, 0.2, 0.2);
@@ -820,6 +997,18 @@ void VIOManager::retrieveFromVisualSparseMap(cv::Mat img, vector<pointWithVar> &
       visual_submap->errors.push_back(error);
       visual_submap->warp_patch.push_back(patch_wrap);
       visual_submap->inv_expo_list.push_back(ref_ftr->inv_expo_time_);
+      if (parity_visual_debug_active_) {
+        SHA256_Update(&parity_visual_debug_ctx_, &grid_num[i], sizeof(int));
+        const uint64_t point_index = visual_submap->voxel_points.size() - 1;
+        SHA256_Update(&parity_visual_debug_ctx_, &point_index, sizeof(point_index));
+        SHA256_Update(&parity_visual_debug_ctx_, &pt->pos_, sizeof(double) * 3);
+        SHA256_Update(&parity_visual_debug_ctx_, &ref_ftr->id_, sizeof(int));
+        SHA256_Update(&parity_visual_debug_ctx_, &search_level, sizeof(int));
+        SHA256_Update(&parity_visual_debug_ctx_, ref_ftr->patch_,
+                      sizeof(float) * static_cast<size_t>(patch_size_total));
+        const double accepted_error = error;
+        SHA256_Update(&parity_visual_debug_ctx_, &accepted_error, sizeof(double));
+      }
 
       // t_5 += omp_get_wtime() - t_1;
     }
@@ -1542,6 +1731,25 @@ void VIOManager::updateStateInverse(cv::Mat img, int level)
       const float w_ref_bl = (1.0 - subpix_u_ref) * subpix_v_ref;
       const float w_ref_br = subpix_u_ref * subpix_v_ref;
 
+      bool point_oob = false;
+      for (int gx = 0; gx < patch_size && !point_oob; ++gx) {
+        for (int gy = 0; gy < patch_size; ++gy) {
+          const int gr = v_ref_i + (gx - patch_size_half) * scale;
+          const int gc = u_ref_i + (gy - patch_size_half) * scale;
+          if (gr - scale < 0 || gc - scale < 0 ||
+              gr + 2 * scale >= height || gc + 2 * scale >= width) {
+            point_oob = true;
+            break;
+          }
+        }
+      }
+      if (point_oob) {
+        z.segment(i * patch_size_total, patch_size_total).setZero();
+        H_sub.block(i * patch_size_total, 0, patch_size_total, 6).setZero();
+        visual_submap->errors[i] = 0.0f;
+        continue;
+      }
+
       vector<float> P = visual_submap->warp_patch[i];
       for (int x = 0; x < patch_size; x++)
       {
@@ -1564,6 +1772,10 @@ void VIOManager::updateStateInverse(cv::Mat img, int level)
       error += patch_error;
     }
 
+    if (n_meas == 0) {
+      EKF_end = true;
+      break;
+    }
     error = error / n_meas;
 
     compute_jacobian_time += omp_get_wtime() - t1;
@@ -1618,9 +1830,56 @@ void VIOManager::updateState(cv::Mat img, int level)
   H_sub.resize(H_DIM, 7);
   H_sub.setZero();
 
+  std::string parity_warp_sha;
+  std::string parity_gray_sha;
+  if (parity_visual_debug_active_) {
+    SHA256_CTX warp_ctx;
+    SHA256_Init(&warp_ctx);
+    const uint64_t warp_count = visual_submap->warp_patch.size();
+    SHA256_Update(&warp_ctx, &warp_count, sizeof(warp_count));
+    for (const auto &patch : visual_submap->warp_patch) {
+      const uint64_t patch_size = patch.size();
+      SHA256_Update(&warp_ctx, &patch_size, sizeof(patch_size));
+      SHA256_Update(&warp_ctx, patch.data(), sizeof(float) * patch_size);
+    }
+    SHA256_Update(&warp_ctx, visual_submap->inv_expo_list.data(),
+                  sizeof(double) * visual_submap->inv_expo_list.size());
+    unsigned char warp_digest[SHA256_DIGEST_LENGTH];
+    SHA256_Final(warp_digest, &warp_ctx);
+    parity_warp_sha = fast_livo_parity::hexDigest(warp_digest, SHA256_DIGEST_LENGTH);
+
+    SHA256_CTX gray_ctx;
+    SHA256_Init(&gray_ctx);
+    const int rows = img.rows;
+    const int cols = img.cols;
+    const int type = img.type();
+    SHA256_Update(&gray_ctx, &rows, sizeof(rows));
+    SHA256_Update(&gray_ctx, &cols, sizeof(cols));
+    SHA256_Update(&gray_ctx, &type, sizeof(type));
+    for (int r = 0; r < img.rows; ++r) {
+      SHA256_Update(&gray_ctx, img.ptr<unsigned char>(r), cols * img.elemSize());
+    }
+    unsigned char gray_digest[SHA256_DIGEST_LENGTH];
+    SHA256_Final(gray_digest, &gray_ctx);
+    parity_gray_sha = fast_livo_parity::hexDigest(gray_digest, SHA256_DIGEST_LENGTH);
+  }
+
   double td_grad_converged = 0.0;
   double td_jac_sq_converged = 0.0;
   bool   td_iter_accepted = false;
+
+  std::vector<float> parity_pc_u;
+  std::vector<float> parity_pc_v;
+  std::vector<int> parity_u_ref_i;
+  std::vector<int> parity_v_ref_i;
+  std::vector<int> parity_bad_r;
+  std::vector<int> parity_bad_c;
+  std::vector<uint8_t> parity_oob_point;
+  std::vector<float> parity_point_error;
+  std::vector<std::string> parity_point_z_sha;
+  std::string parity_clean_z_sha;
+  std::string parity_clean_h_sha;
+  uint64_t parity_clean_points = 0;
 
   for (int iteration = 0; iteration < max_iterations; iteration++)
   {
@@ -1644,15 +1903,29 @@ void VIOManager::updateState(cv::Mat img, int level)
     int n_meas = 0;
     double td_grad_sum = 0.0;
     double td_jac_sq_sum = 0.0;
+    uint64_t parity_oob_reads = 0;
+    uint64_t parity_oob_points = 0;
     const V3D td_omega = rs_omega_b;
     const V3D td_vel   = state->vel_end;
+    if (parity_visual_debug_active_ && iteration == 0 &&
+        level == patch_pyrimid_level - 1) {
+      parity_pc_u.resize(total_points);
+      parity_pc_v.resize(total_points);
+      parity_u_ref_i.assign(total_points, 0);
+      parity_v_ref_i.assign(total_points, 0);
+      parity_bad_r.assign(total_points, 0);
+      parity_bad_c.assign(total_points, 0);
+      parity_oob_point.assign(total_points, 0);
+      parity_point_error.assign(total_points, 0.0f);
+      parity_point_z_sha.assign(total_points, std::string());
+    }
     // int max_threads = omp_get_max_threads();
     // int desired_threads = std::min(max_threads, total_points);
     // omp_set_num_threads(desired_threads);
 
     #ifdef MP_EN
       omp_set_num_threads(MP_PROC_NUM);
-      #pragma omp parallel for reduction(+:error, n_meas, td_grad_sum, td_jac_sq_sum)
+      #pragma omp parallel for reduction(+:error, n_meas, td_grad_sum, td_jac_sq_sum, parity_oob_reads, parity_oob_points)
     #endif
     for (int i = 0; i < total_points; i++)
     {
@@ -1709,6 +1982,64 @@ void VIOManager::updateState(cv::Mat img, int level)
       float w_ref_bl = (1.0 - subpix_u_ref) * subpix_v_ref;
       float w_ref_br = subpix_u_ref * subpix_v_ref;
 
+      bool parity_point_image_oob = false;
+      // Guard only the current-frame direct-image taps. The reference warp
+      // has its own bounds handling and is intentionally unchanged. Unlike
+      // the old border=40 heuristic, this includes search_level and every
+      // interpolation/gradient tap at the point's actual pyramid scale.
+      for (int gx = 0; gx < patch_size && !parity_point_image_oob; ++gx) {
+        for (int gy = 0; gy < patch_size; ++gy) {
+          const int gr = v_ref_i + (gx - patch_size_half) * scale;
+          const int gc = u_ref_i + (gy - patch_size_half) * scale;
+          if (gr - scale < 0 || gc - scale < 0 ||
+              gr + 2 * scale >= height || gc + 2 * scale >= width) {
+            parity_point_image_oob = true;
+            break;
+          }
+        }
+      }
+      if (parity_point_image_oob) {
+        z.segment(i * patch_size_total, patch_size_total).setZero();
+        H_sub.block(i * patch_size_total, 0, patch_size_total, 7).setZero();
+        visual_submap->errors[i] = 0.0f;
+        continue;
+      }
+      if (parity_visual_debug_active_ && iteration == 0) {
+        if (level == patch_pyrimid_level - 1) {
+          parity_pc_u[i] = pc[0];
+          parity_pc_v[i] = pc[1];
+          parity_u_ref_i[i] = u_ref_i;
+          parity_v_ref_i[i] = v_ref_i;
+        }
+        int first_bad_r = 0;
+        int first_bad_c = 0;
+        // Exact footprint of getImagePatch/updateState interpolation and
+        // gradient taps for this point's actual pyramid scale. The final
+        // algorithm fix below uses this same predicate for every iteration.
+        for (int x = 0; x < patch_size && !parity_point_image_oob; ++x) {
+          for (int y = 0; y < patch_size; ++y) {
+            const int rr = v_ref_i + (x - patch_size_half) * scale;
+            const int cc = u_ref_i + (y - patch_size_half) * scale;
+            if (rr - scale < 0 || cc - scale < 0 ||
+                rr + 2 * scale >= height || cc + 2 * scale >= width) {
+              first_bad_r = rr;
+              first_bad_c = cc;
+              parity_point_image_oob = true;
+              ++parity_oob_reads;
+              break;
+            }
+          }
+        }
+        if (parity_point_image_oob) {
+          ++parity_oob_points;
+          if (level == patch_pyrimid_level - 1) {
+            parity_oob_point[i] = 1;
+            parity_bad_r[i] = first_bad_r;
+            parity_bad_c[i] = first_bad_c;
+          }
+        }
+      }
+
       vector<float> P = visual_submap->warp_patch[i];
       double inv_ref_expo = visual_submap->inv_expo_list[i];
       // ROS_ERROR("inv_ref_expo: %.3lf, state->inv_expo_time: %.3lf\n", inv_ref_expo, state->inv_expo_time);
@@ -1759,11 +2090,51 @@ void VIOManager::updateState(cv::Mat img, int level)
         }
       }
       visual_submap->errors[i] = patch_error;
+      if (parity_visual_debug_active_ && iteration == 0 &&
+          level == patch_pyrimid_level - 1) {
+        parity_point_error[i] = patch_error;
+        parity_point_z_sha[i] = fast_livo_parity::bytesSha256(
+            z.data() + i * patch_size_total,
+            sizeof(double) * patch_size_total);
+      }
       error += patch_error;
     }
 
+    if (parity_visual_debug_active_ && iteration == 0 &&
+        level == patch_pyrimid_level - 1) {
+      SHA256_CTX clean_z_ctx;
+      SHA256_CTX clean_h_ctx;
+      SHA256_Init(&clean_z_ctx);
+      SHA256_Init(&clean_h_ctx);
+      parity_clean_points = 0;
+      for (int i = 0; i < total_points; ++i) {
+        if (parity_oob_point[i]) continue;
+        const uint64_t index = i;
+        SHA256_Update(&clean_z_ctx, &index, sizeof(index));
+        SHA256_Update(&clean_h_ctx, &index, sizeof(index));
+        SHA256_Update(&clean_z_ctx, z.data() + i * patch_size_total,
+                      sizeof(double) * patch_size_total);
+        const auto h_block = H_sub.block(i * patch_size_total, 0,
+                                          patch_size_total, 7);
+        fast_livo_parity::updateMatrixSha(clean_h_ctx, h_block);
+        ++parity_clean_points;
+      }
+      unsigned char clean_z_digest[SHA256_DIGEST_LENGTH];
+      unsigned char clean_h_digest[SHA256_DIGEST_LENGTH];
+      SHA256_Final(clean_z_digest, &clean_z_ctx);
+      SHA256_Final(clean_h_digest, &clean_h_ctx);
+      parity_clean_z_sha = fast_livo_parity::hexDigest(
+          clean_z_digest, SHA256_DIGEST_LENGTH);
+      parity_clean_h_sha = fast_livo_parity::hexDigest(
+          clean_h_digest, SHA256_DIGEST_LENGTH);
+    }
+
+    if (n_meas == 0) {
+      EKF_end = true;
+      break;
+    }
     error = error / n_meas;
-    
+
     compute_jacobian_time += omp_get_wtime() - t1;
 
     // printf("\nPYRAMID LEVEL %i\n---------------\n", level);
@@ -1773,6 +2144,54 @@ void VIOManager::updateState(cv::Mat img, int level)
     //           << std::endl;
 
     double t3 = omp_get_wtime();
+
+    if (parity_visual_debug_active_) {
+      const std::string z_sha = fast_livo_parity::bytesSha256(
+          z.data(), sizeof(double) * z.size());
+      const std::string h_sha = fast_livo_parity::bytesSha256(
+          H_sub.data(), sizeof(double) * H_sub.size());
+      std::ostringstream os;
+      os << "{\"level\":" << level << ",\"iter\":" << iteration
+         << ",\"error\":" << std::setprecision(17) << error
+         << ",\"n_meas\":" << n_meas
+         << ",\"oob_reads\":" << parity_oob_reads
+         << ",\"oob_points\":" << parity_oob_points
+         << ",\"inv_expo\":" << std::setprecision(17) << state->inv_expo_time
+         << ",\"z_sha\":\"" << z_sha
+         << "\",\"h_sha\":\"" << h_sha
+         << "\",\"warp_sha\":\"" << parity_warp_sha
+         << "\",\"gray_sha\":\"" << parity_gray_sha << '"';
+      if (iteration == 0 && level == patch_pyrimid_level - 1) {
+        os << ",\"clean_points\":" << parity_clean_points
+           << ",\"clean_z_sha\":\"" << parity_clean_z_sha
+           << "\",\"clean_h_sha\":\"" << parity_clean_h_sha
+           << "\",\"point_diagnostics\":[";
+        bool first_point = true;
+        for (size_t i = 0; i < parity_point_error.size(); ++i) {
+          if (!first_point) os << ',';
+          first_point = false;
+          os << "{\"i\":" << i
+             << ",\"oob\":" << (parity_oob_point[i] ? 1 : 0)
+             << ",\"u\":" << std::setprecision(9) << parity_pc_u[i]
+             << ",\"v\":" << parity_pc_v[i]
+             << ",\"u_i\":" << parity_u_ref_i[i]
+             << ",\"v_i\":" << parity_v_ref_i[i]
+             << ",\"width\":" << width << ",\"height\":" << height
+             << ",\"search_level\":" << visual_submap->search_levels[i]
+             << ",\"scale\":" << (1 << (level + visual_submap->search_levels[i]))
+             << ",\"first_bad_r\":" << parity_bad_r[i]
+             << ",\"first_bad_c\":" << parity_bad_c[i]
+             << ",\"error\":" << std::setprecision(17) << parity_point_error[i]
+             << ",\"z_sha\":\"" << parity_point_z_sha[i] << "\"}";
+        }
+        os << ']';
+      }
+      os << ",\"cov_sha\":\""
+         << fast_livo_parity::bytesSha256(state->cov.data(),
+                                          sizeof(double) * 19 * 19)
+         << "\"},";
+      parity_ekf_trace_ += os.str();
+    }
 
     if (error <= last_error)
     {
@@ -1806,11 +2225,27 @@ void VIOManager::updateState(cv::Mat img, int level)
       auto &&expo_add = solution.block<1, 1>(6, 0);
       // if ((rot_add.norm() * 57.3f < 0.001f) && (t_add.norm() * 100.0f < 0.001f) && (expo_add.norm() < 0.001f)) EKF_end = true;
       if ((rot_add.norm() * 57.3f < 0.001f) && (t_add.norm() * 100.0f < 0.001f))  EKF_end = true;
+      if (parity_visual_debug_active_) {
+        const Eigen::VectorXd htz_for_hash = HTz;  // diagnostic only
+        std::ostringstream os;
+        os << "{\"level\":" << level << ",\"iter\":" << iteration
+           << ",\"accepted\":true,\"end\":" << (EKF_end ? 1 : 0)
+           << ",\"solution_sha\":\""
+           << fast_livo_parity::bytesSha256(solution.data(),
+                                            sizeof(double) * solution.size())
+           << "\",\"htz_sha\":\""
+           << fast_livo_parity::bytesSha256(htz_for_hash.data(),
+                                            sizeof(double) * htz_for_hash.size())
+           << "\"},";
+        parity_ekf_trace_ += os.str();
+      }
     }
     else
     {
       (*state) = old_state;
       EKF_end = true;
+      if (parity_visual_debug_active_)
+        parity_ekf_trace_ += "{\"rejected\":true},";
     }
 
     update_ekf_time += omp_get_wtime() - t3;
@@ -1940,6 +2375,198 @@ void VIOManager::dumpDataForColmap()
   cnt++;
 }
 
+void VIOManager::updateParityVisualDigest(const cv::Mat &img, double img_time)
+{
+  parity_visual_digest.clear();
+  parity_visual_digest_frame = new_frame_
+      ? static_cast<uint64_t>(new_frame_->id_)
+      : static_cast<uint64_t>(frame_count);
+
+  struct BucketEntry
+  {
+    VOXEL_LOCATION key;
+    const VOXEL_POINTS *points{nullptr};
+    uint64_t null_points{0};
+  };
+  std::vector<BucketEntry> buckets;
+  buckets.reserve(this->feat_map.size());
+  for (const auto &entry : this->feat_map) {
+    BucketEntry bucket;
+    bucket.key = entry.first;
+    bucket.points = entry.second;
+    buckets.push_back(bucket);
+  }
+  std::sort(buckets.begin(), buckets.end(),
+            [](const BucketEntry &a, const BucketEntry &b) {
+              return parityVisualVoxelKeyLess(a.key, b.key);
+            });
+
+  uint64_t null_buckets = 0;
+  uint64_t null_points = 0;
+  uint64_t observation_count = 0;
+  uint64_t converged_count = 0;
+  uint64_t normal_initialized_count = 0;
+  uint64_t has_ref_patch_count = 0;
+  uint64_t ref_patch_nonnull_count = 0;
+  uint64_t missing_patch_count = 0;
+
+  SHA256_CTX bucket_ctx;
+  SHA256_Init(&bucket_ctx);
+  const uint64_t bucket_key_count = buckets.size();
+  fast_livo_parity::updateScalarSha(bucket_ctx, bucket_key_count);
+
+  std::vector<ParityVisualPointRecord> records;
+  records.reserve(buckets.size());
+  for (BucketEntry &bucket : buckets) {
+    uint64_t bucket_point_count = 0;
+    if (!bucket.points) {
+      ++null_buckets;
+    } else {
+      bucket_point_count = bucket.points->voxel_points.size();
+      for (const VisualPoint *point : bucket.points->voxel_points) {
+        if (!point) {
+          ++bucket.null_points;
+          ++null_points;
+          continue;
+        }
+        if (point->is_converged_) ++converged_count;
+        if (point->is_normal_initialized_) ++normal_initialized_count;
+        if (point->has_ref_patch_) {
+          ++has_ref_patch_count;
+          // Do not inspect ref_patch unless the validity flag is set: the
+          // constructor does not initialize that pointer.
+          if (point->ref_patch) ++ref_patch_nonnull_count;
+        }
+        for (const Feature *observation : point->obs_) {
+          if (observation && !observation->patch_) ++missing_patch_count;
+        }
+        if (point->has_ref_patch_ && point->ref_patch &&
+            !point->ref_patch->patch_) {
+          ++missing_patch_count;
+        }
+        records.push_back(parityMakeVisualPointRecord(
+            bucket.key, point, patch_size_total, observation_count));
+      }
+    }
+    fast_livo_parity::updateScalarSha(bucket_ctx, bucket.key.x);
+    fast_livo_parity::updateScalarSha(bucket_ctx, bucket.key.y);
+    fast_livo_parity::updateScalarSha(bucket_ctx, bucket.key.z);
+    const uint8_t bucket_present = bucket.points ? 1 : 0;
+    fast_livo_parity::updateScalarSha(bucket_ctx, bucket_present);
+    fast_livo_parity::updateScalarSha(bucket_ctx, bucket_point_count);
+    fast_livo_parity::updateScalarSha(bucket_ctx, bucket.null_points);
+  }
+  const std::string bucket_sha = paritySha256Final(bucket_ctx);
+
+  std::sort(records.begin(), records.end(), parityVisualPointLess);
+
+  SHA256_CTX map_ctx;
+  SHA256_Init(&map_ctx);
+  const uint64_t point_count = records.size();
+  fast_livo_parity::updateScalarSha(map_ctx, point_count);
+  fast_livo_parity::updateScalarSha(map_ctx, null_buckets);
+  fast_livo_parity::updateScalarSha(map_ctx, null_points);
+  for (const auto &record : records) {
+    fast_livo_parity::updateScalarSha(map_ctx, record.bucket.x);
+    fast_livo_parity::updateScalarSha(map_ctx, record.bucket.y);
+    fast_livo_parity::updateScalarSha(map_ctx, record.bucket.z);
+    fast_livo_parity::updateScalarSha(map_ctx, record.digest.size());
+    fast_livo_parity::updateRawSha(map_ctx, record.digest.data(),
+                                   record.digest.size());
+  }
+  const std::string map_sha = paritySha256Final(map_ctx);
+
+  SHA256_CTX position_normal_ctx;
+  SHA256_Init(&position_normal_ctx);
+  fast_livo_parity::updateScalarSha(position_normal_ctx, point_count);
+  for (const auto &record : records) {
+    const VisualPoint *point = record.point;
+    fast_livo_parity::updateScalarSha(position_normal_ctx, record.position);
+    fast_livo_parity::updateMatrixSha(position_normal_ctx, point->normal_);
+    fast_livo_parity::updateMatrixSha(position_normal_ctx,
+                                      point->previous_normal_);
+  }
+  const std::string position_normal_sha =
+      paritySha256Final(position_normal_ctx);
+
+  uint64_t grid_unknown = 0;
+  uint64_t grid_map = 0;
+  uint64_t grid_pointcloud = 0;
+  uint64_t grid_other = 0;
+  SHA256_CTX grid_ctx;
+  SHA256_Init(&grid_ctx);
+  const uint64_t grid_count = grid_num.size();
+  fast_livo_parity::updateScalarSha(grid_ctx, grid_count);
+  for (const int cell : grid_num) {
+    switch (cell) {
+      case TYPE_UNKNOWN: ++grid_unknown; break;
+      case TYPE_MAP: ++grid_map; break;
+      case TYPE_POINTCLOUD: ++grid_pointcloud; break;
+      default: ++grid_other; break;
+    }
+    fast_livo_parity::updateScalarSha(grid_ctx, cell);
+  }
+  const std::string grid_sha = paritySha256Final(grid_ctx);
+
+  const std::string image_sha = parityImageContentSha256(img);
+  std::string pose_sha;
+  if (new_frame_) {
+    SHA256_CTX pose_ctx;
+    SHA256_Init(&pose_ctx);
+    parityUpdatePose(pose_ctx, new_frame_->T_f_w_);
+    pose_sha = paritySha256Final(pose_ctx);
+  }
+
+  const uint64_t submap_points = visual_submap
+      ? visual_submap->voxel_points.size()
+      : 0;
+  const bool has_state = state != nullptr;
+  std::ostringstream out;
+  out << "\"visual_buckets\":" << buckets.size()
+      << ",\"visual_points\":" << point_count
+      << ",\"observations\":" << observation_count
+      << ",\"converged\":" << converged_count
+      << ",\"normal_initialized\":" << normal_initialized_count
+      << ",\"has_ref_patch\":" << has_ref_patch_count
+      << ",\"ref_patch_nonnull\":" << ref_patch_nonnull_count
+      << ",\"null_buckets\":" << null_buckets
+      << ",\"null_points\":" << null_points
+      << ",\"missing_patch\":" << missing_patch_count
+      << ",\"visual_bucket_sha256\":\"" << bucket_sha << '"'
+      << ",\"visual_map_sha256\":\"" << map_sha << '"'
+      << ",\"position_normal_sha256\":\"" << position_normal_sha << '"'
+      << ",\"frame_id\":" << parity_visual_digest_frame
+      << ",\"frame_count\":" << frame_count
+      << ",\"total_points\":" << total_points
+      << ",\"submap_points\":" << submap_points
+      << ",\"grid_num_total\":" << grid_count
+      << ",\"grid_num_unknown\":" << grid_unknown
+      << ",\"grid_num_map\":" << grid_map
+      << ",\"grid_num_pointcloud\":" << grid_pointcloud
+      << ",\"grid_num_other\":" << grid_other
+      << ",\"grid_num_sha256\":\"" << grid_sha << '"'
+      << ",\"image_rows\":" << img.rows
+      << ",\"image_cols\":" << img.cols
+      << ",\"image_type\":" << img.type()
+      << ",\"image_content_sha256\":\"" << image_sha << '"'
+      << ",\"pose_sha256\":";
+  if (pose_sha.empty()) out << "null";
+  else out << '"' << pose_sha << '"';
+  out << ",\"img_time\":" << parityJsonDouble(img_time)
+      << ",\"cur_img_time\":" << parityJsonDouble(cur_img_time_)
+      << ",\"img_time_offset\":" << parityJsonDouble(parity_img_time_offset)
+      << ",\"state_available\":" << (has_state ? 1 : 0)
+      << ",\"inv_expo_time\":";
+  if (has_state) out << parityJsonDouble(state->inv_expo_time);
+  else out << "null";
+  out << ",\"exposure_estimate_en\":" << (exposure_estimate_en ? 1 : 0)
+      << ",\"td_estimate_enable\":" << (td_estimate_enable ? 1 : 0)
+      << ",\"td_step_pending\":" << parityJsonDouble(td_step_pending)
+      << ",\"td_last_grad_sum\":" << parityJsonDouble(td_last_grad_sum)
+      << ",\"td_last_jac_sq_sum\":" << parityJsonDouble(td_last_jac_sq_sum);
+  parity_visual_digest = out.str();
+}
+
 void VIOManager::processFrame(cv::Mat &img, vector<pointWithVar> &pg, const unordered_map<VOXEL_LOCATION, VoxelOctoTree *> &feat_map, double img_time)
 {
   cur_img_time_ = img_time;
@@ -1991,6 +2618,14 @@ void VIOManager::processFrame(cv::Mat &img, vector<pointWithVar> &pg, const unor
 
   frame_count++;
   ave_total = ave_total * (frame_count - 1) / frame_count + (t7 - t1 - (t5 - t4)) / frame_count;
+
+  if (parity_visual_digest_enabled) {
+    updateParityVisualDigest(img, img_time);
+  } else {
+    // No map/image traversal or SHA256 work on the default path.
+    parity_visual_digest.clear();
+    parity_visual_digest_frame = 0;
+  }
 
   // printf("[ VIO ] feat_map.size(): %zu\n", feat_map.size());
   // printf("\033[1;32m[ VIO time ]: current frame: retrieveFromVisualSparseMap time: %.6lf secs.\033[0m\n", t2 - t1);

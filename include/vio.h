@@ -15,9 +15,15 @@ which is included as part of this source code package.
 
 #include "voxel_map.h"
 #include "feature.h"
+#include <openssl/sha.h>
 #include <opencv2/imgproc/imgproc_c.h>
 #include <pcl/filters/voxel_grid.h>
+#include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <set>
+#include <string>
+#include <vector>
 #include <vikit/math_utils.h>
 #include <vikit/robust_cost.h>
 #include <vikit/vision.h>
@@ -80,6 +86,17 @@ public:
   }
 };
 
+// Canonical ordering for parity-only visual-map traversal. Kept inline so the
+// standalone parity test can exercise the exact comparator without linking
+// VIOManager. It is not used by any online feature-selection path.
+inline bool parityVisualVoxelKeyLess(const VOXEL_LOCATION &a,
+                                     const VOXEL_LOCATION &b)
+{
+  if (a.x != b.x) return a.x < b.x;
+  if (a.y != b.y) return a.y < b.y;
+  return a.z < b.z;
+}
+
 class VIOManager
 {
 public:
@@ -105,6 +122,22 @@ public:
   double fx, fy, cx, cy;
   int patch_pyrimid_level, patch_size, patch_size_total, patch_size_half, border, warp_len;
   int max_iterations, total_points;
+
+  // Parity-only per-frame reference selection digest (default inactive).
+  bool parity_visual_debug_active_{false};
+  SHA256_CTX parity_visual_debug_ctx_{};
+  uint64_t parity_visual_frame_id_{0};
+  std::string parity_ekf_trace_;
+
+  // Task4: opt-in deterministic visual-map summary for parity traces.
+  // LIVMapper (or another owner) sets this from parity.visual_map_digest.
+  // Disabled by default: processFrame then only tests the bool and clears the
+  // two outputs; it performs no map/image traversal or SHA256 work.
+  bool parity_visual_digest_enabled{false};
+  std::string parity_visual_digest;  // JSON fields without outer braces
+  uint64_t parity_visual_digest_frame{0};
+  // Diagnostic mirror only; LIVMapper may copy img_time_offset here.
+  double parity_img_time_offset{0.0};
 
   double img_point_cov, outlier_threshold, ncc_thre;
 
@@ -164,6 +197,7 @@ public:
   void updateStateInverse(cv::Mat img, int level);
   void updateState(cv::Mat img, int level);
   void processFrame(cv::Mat &img, vector<pointWithVar> &pg, const unordered_map<VOXEL_LOCATION, VoxelOctoTree *> &feat_map, double img_time);
+  void updateParityVisualDigest(const cv::Mat &img, double img_time);
   void retrieveFromVisualSparseMap(cv::Mat img, vector<pointWithVar> &pg, const unordered_map<VOXEL_LOCATION, VoxelOctoTree *> &plane_map);
   void generateVisualMapPoints(cv::Mat img, vector<pointWithVar> &pg);
   void setImuToLidarExtrinsic(const V3D &transl, const M3D &rot);

@@ -18,7 +18,12 @@ set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -O0 -g")
 message(STATUS "Current CPU architecture: ${CMAKE_SYSTEM_PROCESSOR}")
 
 # Specific settings for Release build
-option(FL2_ENABLE_NATIVE_ARCH "Enable CPU-specific tuning (may mismatch system PCL Eigen alignment)" ON)
+# System PCL's explicitly instantiated cloud/filter code uses the distro's
+# Eigen allocation configuration. On x86 with AVX, -march=native changes this
+# translation unit to 32-byte handmade aligned allocation while system PCL may
+# return ordinary 16-byte-malloc storage, causing invalid aligned_free() during
+# cloud replacement/destruction. Keep the default ABI-compatible with PCL.
+option(FL2_ENABLE_NATIVE_ARCH "Enable CPU-specific tuning; only with matching PCL/Eigen allocation ABI" OFF)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|aarch64|ARM|AARCH64)")
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64")
     # 64-bit ARM optimizations (e.g., RK3588 and Jetson Orin NX)
@@ -50,8 +55,27 @@ include(ProcessorCount)
 ProcessorCount(N)
 message(STATUS "Processor count: ${N}")
 
-# Set the number of cores for multithreading
-if(N GREATER 4)
+# Set the number of cores for multithreading. FL2_PARITY_MP_PROC_NUM is an
+# explicit diagnostic override; 1 disables MP_EN so sequence-level parity can
+# separate reduction-order nondeterminism from context mismatch. Default 0
+# preserves the original auto-detected behavior for all non-parity builds.
+set(FL2_PARITY_MP_PROC_NUM "0" CACHE STRING
+    "Parity diagnostic: force MP_PROC_NUM (1 disables MP_EN); 0 = auto")
+option(FL2_PARITY_GUARD_VIO_IMAGE_FOOTPRINT
+       "Skip only current-frame VIO residuals whose actual interpolated/gradient taps leave the image"
+       OFF)
+if(FL2_PARITY_GUARD_VIO_IMAGE_FOOTPRINT)
+  add_definitions(-DFL2_PARITY_GUARD_VIO_IMAGE_FOOTPRINT)
+endif()
+if(NOT FL2_PARITY_MP_PROC_NUM STREQUAL "0")
+  set(PROC_NUM "${FL2_PARITY_MP_PROC_NUM}")
+  if(PROC_NUM GREATER 1)
+    add_definitions(-DMP_EN -DMP_PROC_NUM=${PROC_NUM})
+  else()
+    add_definitions(-DMP_PROC_NUM=1)
+  endif()
+  message(STATUS "Parity MP override: Cores: ${PROC_NUM}")
+elseif(N GREATER 4)
   math(EXPR PROC_NUM "4")
   add_definitions(-DMP_EN -DMP_PROC_NUM=${PROC_NUM})
   message(STATUS "Multithreading enabled. Cores: ${PROC_NUM}")
