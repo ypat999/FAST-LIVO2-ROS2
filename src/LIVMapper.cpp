@@ -15,6 +15,33 @@ which is included as part of this source code package.
 #include <opencv2/imgproc.hpp>
 
 using namespace Sophus;
+
+namespace {
+
+// PCD has no separate sampling-status field. Carry it in alpha while saving:
+// 255 = an image/diagnostic colour was sampled (RGB may legitimately be 0,0,0
+// for a black tyre), 254 = no colour was sampled and RGB is only a placeholder.
+// Both values are effectively opaque in PCD viewers; final exports normalize
+// alpha to 255 after splitting by this explicit status.
+constexpr uint8_t kColorSampledAlpha = 255;
+constexpr uint8_t kUncoloredAlpha = 254;
+
+// TURBO LUT: low t is blue/purple, high t is red/yellow.
+void diagnosticColor(float t, uint8_t &r, uint8_t &g, uint8_t &b)
+{
+  static cv::Mat lut;
+  if (lut.empty())
+  {
+    cv::Mat values(1, 256, CV_8U);
+    for (int i = 0; i < 256; ++i) values.at<uint8_t>(0, i) = static_cast<uint8_t>(i);
+    cv::applyColorMap(values, lut, cv::COLORMAP_TURBO);
+  }
+  t = std::max(0.0f, std::min(1.0f, t));
+  const cv::Vec3b bgr = lut.at<cv::Vec3b>(0, static_cast<int>(t * 255.0f));
+  r = bgr[2]; g = bgr[1]; b = bgr[0];
+}
+
+}  // namespace
 LIVMapper::LIVMapper(rclcpp::Node::SharedPtr &node, std::string node_name)
     : node(std::make_shared<rclcpp::Node>(node_name)),
       extT(0, 0, 0),
@@ -79,6 +106,7 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
   this->node->declare_parameter<int>("vio.outlier_threshold", 100);
   this->node->declare_parameter<double>("time_offset.exposure_time_init", 0.0);
   this->node->declare_parameter<double>("time_offset.img_time_offset", 0.0);
+  this->node->declare_parameter<double>("time_offset.img_time_scale", 1.0);
   this->node->declare_parameter<double>("time_offset.imu_time_offset", 0.0);
   this->node->declare_parameter<double>("time_offset.lidar_time_offset", 0.0);
   this->node->declare_parameter<bool>("rolling_shutter.enable", false);
@@ -130,6 +158,23 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
   this->node->declare_parameter<double>("publish.blind_rgb_points", 0.01);
   this->node->declare_parameter<double>("publish.color_crop_ratio", 1.0);
   this->node->declare_parameter<int>("publish.pub_scan_num", 1);
+  this->node->declare_parameter<bool>("publish.keep_uncolored_points", true);
+  this->node->declare_parameter<double>("publish.min_color_intensity", 0.0);
+  this->node->declare_parameter<double>("publish.max_color_intensity", 0.0);
+  this->node->declare_parameter<bool>("publish.save_color_intensity", false);
+  this->node->declare_parameter<std::string>("publish.color_mode", "rgb");
+  this->node->declare_parameter<double>("publish.depth_color_min", 1.0);
+  this->node->declare_parameter<double>("publish.depth_color_max", 12.0);
+  this->node->declare_parameter<double>("publish.intensity_color_max", 80.0);
+  this->node->declare_parameter<bool>("publish.occlusion_color_test", true);
+  this->node->declare_parameter<double>("publish.occlusion_depth_bias", 0.12);
+  this->node->declare_parameter<double>("publish.occlusion_rel_depth_bias", 0.02);
+  this->node->declare_parameter<double>("publish.color_image_max_age", 0.15);
+  this->node->declare_parameter<bool>("publish.color_pose_at_image_time", false);
+  this->node->declare_parameter<double>("publish.color_pose_interp_max_gap", 0.25);
+  this->node->declare_parameter<bool>("publish.color_reject_future_image", false);
+  this->node->declare_parameter<bool>("publish.color_debug_log", false);
+  this->node->declare_parameter<double>("publish.depth_history_window", 0.30);
   this->node->declare_parameter<bool>("publish.pub_effect_point_en", false);
   this->node->declare_parameter<bool>("publish.dense_map_en", false);
 
@@ -158,6 +203,7 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
   this->node->get_parameter("vio.outlier_threshold", outlier_threshold);
   this->node->get_parameter("time_offset.exposure_time_init", exposure_time_init);
   this->node->get_parameter("time_offset.img_time_offset", img_time_offset);
+  this->node->get_parameter("time_offset.img_time_scale", img_time_scale);
   this->node->get_parameter("time_offset.imu_time_offset", imu_time_offset);
   this->node->get_parameter("time_offset.lidar_time_offset", lidar_time_offset);
   this->node->get_parameter("rolling_shutter.enable", rolling_shutter_enable);
@@ -211,6 +257,23 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
   this->node->get_parameter("publish.blind_rgb_points", blind_rgb_points);
   this->node->get_parameter("publish.color_crop_ratio", color_crop_ratio);
   this->node->get_parameter("publish.pub_scan_num", pub_scan_num);
+  this->node->get_parameter("publish.keep_uncolored_points", keep_uncolored_points);
+  this->node->get_parameter("publish.min_color_intensity", min_color_intensity);
+  this->node->get_parameter("publish.max_color_intensity", max_color_intensity);
+  this->node->get_parameter("publish.save_color_intensity", save_color_intensity);
+  this->node->get_parameter("publish.color_mode", color_mode);
+  this->node->get_parameter("publish.depth_color_min", depth_color_min);
+  this->node->get_parameter("publish.depth_color_max", depth_color_max);
+  this->node->get_parameter("publish.intensity_color_max", intensity_color_max);
+  this->node->get_parameter("publish.occlusion_color_test", occlusion_color_test);
+  this->node->get_parameter("publish.occlusion_depth_bias", occlusion_depth_bias);
+  this->node->get_parameter("publish.occlusion_rel_depth_bias", occlusion_rel_depth_bias);
+  this->node->get_parameter("publish.color_image_max_age", color_image_max_age);
+  this->node->get_parameter("publish.color_pose_at_image_time", color_pose_at_image_time);
+  this->node->get_parameter("publish.color_pose_interp_max_gap", color_pose_interp_max_gap);
+  this->node->get_parameter("publish.color_reject_future_image", color_reject_future_image);
+  this->node->get_parameter("publish.color_debug_log", color_debug_log);
+  this->node->get_parameter("publish.depth_history_window", depth_history_window);
   this->node->get_parameter("publish.pub_effect_point_en", pub_effect_point_en);
   this->node->get_parameter("publish.dense_map_en", dense_map_en);
 }
@@ -621,6 +684,26 @@ void LIVMapper::handleLIO()
   _state = voxelmap_manager->state_;
   _pv_list = voxelmap_manager->pv_list_;
 
+  if (color_pose_at_image_time)
+  {
+    const double pose_t = LidarMeasures.last_lio_update_time;
+    if (std::isfinite(pose_t) && pose_t > 0.0)
+    {
+      if (!color_lio_pose_history_.empty() &&
+          std::abs(color_lio_pose_history_.back().t - pose_t) < 1e-6)
+      {
+        color_lio_pose_history_.back().R = _state.rot_end;
+        color_lio_pose_history_.back().p = _state.pos_end;
+      }
+      else if (color_lio_pose_history_.empty() || pose_t > color_lio_pose_history_.back().t)
+      {
+        color_lio_pose_history_.push_back({pose_t, _state.rot_end, _state.pos_end});
+      }
+      while (!color_lio_pose_history_.empty() && color_lio_pose_history_.front().t < pose_t - 5.0)
+        color_lio_pose_history_.pop_front();
+    }
+  }
+
   double t2 = omp_get_wtime();
 
   if (imu_prop_enable) 
@@ -691,6 +774,10 @@ void LIVMapper::handleLIO()
     RGBpointBodyToWorld(&laserCloudFullRes->points[i], &laserCloudWorld->points[i]);
   }
   *pcl_w_wait_pub = *laserCloudWorld;
+  // This is a new LIO segment. Any previous copy lives in pcl_wait_pub; the new
+  // segment still has to be queued exactly once by publish_frame_world().
+  pcl_w_wait_pub_queued_ = false;
+  pcl_w_wait_pub_settled_ = false;
 
   publish_frame_world(pubLaserCloudFullRes, vio_manager);
 
@@ -768,19 +855,55 @@ void LIVMapper::savePCD()
 
     if (img_en)
     {
-      pcl::PointCloud<pcl::PointXYZRGB>::Ptr downsampled_cloud(new pcl::PointCloud<pcl::PointXYZRGB>);
-      pcl::VoxelGrid<pcl::PointXYZRGB> voxel_filter;
-      voxel_filter.setInputCloud(pcl_wait_save);
-      voxel_filter.setLeafSize(filter_size_pcd, filter_size_pcd, filter_size_pcd);
-      voxel_filter.filter(*downsampled_cloud);
-  
+      // By convention filter_size_pcd <= 0 means "save every raw point and do
+      // not create a second, downsampled PCD". The raw cloud is never modified.
+      pcl::PointCloud<pcl::PointXYZRGB>::Ptr downsampled_cloud = pcl_wait_save;
+      const bool downsample_pcd = filter_size_pcd > 0.0;
+      if (downsample_pcd)
+      {
+        downsampled_cloud.reset(new pcl::PointCloud<pcl::PointXYZRGB>);
+        pcl::VoxelGrid<pcl::PointXYZRGB> voxel_filter;
+        voxel_filter.setInputCloud(pcl_wait_save);
+        voxel_filter.setLeafSize(filter_size_pcd, filter_size_pcd, filter_size_pcd);
+        voxel_filter.filter(*downsampled_cloud);
+      }
+
       pcd_writer.writeBinary(raw_points_dir, *pcl_wait_save); // Save the raw point cloud data
       std::cout << GREEN << "Raw point cloud data saved to: " << raw_points_dir 
                 << " with point count: " << pcl_wait_save->points.size() << RESET << std::endl;
-      
-      pcd_writer.writeBinary(downsampled_points_dir, *downsampled_cloud); // Save the downsampled point cloud data
-      std::cout << GREEN << "Downsampled point cloud data saved to: " << downsampled_points_dir 
-                << " with point count after filtering: " << downsampled_cloud->points.size() << RESET << std::endl;
+
+      if (save_color_intensity)
+      {
+        const std::string intensity_dir = std::string(ROOT_DIR) + "Log/pcd/all_raw_points.intensity.bin";
+        if (color_intensity_save_.size() != pcl_wait_save->points.size())
+        {
+          std::cerr << "Color intensity sidecar size mismatch: intensity="
+                    << color_intensity_save_.size() << " rgb=" << pcl_wait_save->points.size() << std::endl;
+        }
+        else
+        {
+          std::ofstream intensity_file(intensity_dir, std::ios::binary);
+          const uint64_t count = color_intensity_save_.size();
+          intensity_file.write(reinterpret_cast<const char *>(&count), sizeof(count));
+          intensity_file.write(reinterpret_cast<const char *>(color_intensity_save_.data()),
+                               static_cast<std::streamsize>(count * sizeof(float)));
+          intensity_file.close();
+          std::cout << GREEN << "Raw color intensity sidecar saved to: " << intensity_dir
+                    << " with point count: " << count << RESET << std::endl;
+        }
+      }
+
+      if (downsample_pcd)
+      {
+        pcd_writer.writeBinary(downsampled_points_dir, *downsampled_cloud);
+        std::cout << GREEN << "Downsampled point cloud data saved to: " << downsampled_points_dir
+                  << " with point count after filtering: " << downsampled_cloud->points.size() << RESET << std::endl;
+      }
+      else
+      {
+        std::cout << "PCD downsampling disabled (filter_size_pcd=" << filter_size_pcd
+                  << "); no duplicate downsampled cloud written." << std::endl;
+      }
 
       if(colmap_output_en)
       {
@@ -889,7 +1012,66 @@ void LIVMapper::run(rclcpp::Node::SharedPtr &node)
       ++vio_guard_blocked_;
     }
   }
+
+  // Flush the last LIO segment if playback ends before its matching VIO frame.
+  // It has no image observation yet, but must not disappear from the raw map.
+  if (pcd_save_en && img_en && pcd_save_interval < 0 && !pcl_wait_pub->empty())
+  {
+    PointCloudXYZRGB::Ptr tail(new PointCloudXYZRGB());
+    tail->reserve(pcl_wait_pub->size());
+    if (save_color_intensity) color_intensity_save_.reserve(color_intensity_save_.size() + pcl_wait_pub->size());
+    for (const auto &p : pcl_wait_pub->points)
+    {
+      PointTypeRGB rgb;
+      rgb.x = p.x; rgb.y = p.y; rgb.z = p.z;
+      rgb.r = rgb.g = rgb.b = 0;
+      rgb.a = kUncoloredAlpha;
+      tail->push_back(rgb);
+      if (save_color_intensity) color_intensity_save_.push_back(p.intensity);
+    }
+    *pcl_wait_save += *tail;
+    PointCloudXYZI().swap(*pcl_wait_pub);
+    pcl_w_wait_pub_queued_ = false;
+    pcl_w_wait_pub_settled_ = false;
+  }
   savePCD();
+}
+
+bool LIVMapper::interpolateLioColorPose(double t, M3D &Rwi, V3D &Pwi) const
+{
+  if (color_lio_pose_history_.size() < 2) return false;
+  const auto &last = color_lio_pose_history_.back();
+  if (t > last.t + 1e-6 || t < color_lio_pose_history_.front().t - 1e-6) return false;
+
+  auto upper = color_lio_pose_history_.begin();
+  while (upper != color_lio_pose_history_.end() && upper->t < t) ++upper;
+  if (upper == color_lio_pose_history_.end() || upper == color_lio_pose_history_.begin())
+  {
+    if (upper != color_lio_pose_history_.end() && std::abs(upper->t - t) < 1e-6)
+    {
+      Rwi = upper->R;
+      Pwi = upper->p;
+      return true;
+    }
+    return false;
+  }
+  auto lower = upper - 1;
+  const double dt = upper->t - lower->t;
+  if (dt <= 1e-6 || dt > color_pose_interp_max_gap) return false;
+  const double a = std::max(0.0, std::min(1.0, (t - lower->t) / dt));
+  const M3D dR = lower->R.transpose() * upper->R;
+  const double angle = std::acos(std::max(-1.0, std::min(1.0, (dR.trace() - 1.0) * 0.5)));
+  if (!std::isfinite(angle) || angle > 0.35) return false;  // >20 deg over one gap: likely a jump.
+  const V3D w = angle > 1e-8 ? V3D(0.5 * angle * (dR(2, 1) - dR(1, 2)) / std::sin(angle),
+                                   0.5 * angle * (dR(0, 2) - dR(2, 0)) / std::sin(angle),
+                                   0.5 * angle * (dR(1, 0) - dR(0, 1)) / std::sin(angle))
+                             : V3D::Zero();
+  Rwi = lower->R * Exp(V3D(a * w));
+  Eigen::Quaterniond qr(Rwi);
+  qr.normalize();
+  Rwi = qr.toRotationMatrix();
+  Pwi = (1.0 - a) * lower->p + a * upper->p;
+  return true;
 }
 
 void LIVMapper::prop_imu_once(StatesGroup &imu_prop_state, const double dt, V3D acc_avr, V3D angvel_avr)
@@ -1212,7 +1394,10 @@ void LIVMapper::img_cbk(const sensor_msgs::msg::Image::ConstSharedPtr &msg_in)
     if (++frame_counter % 4 != 0) return;
   }
   // double msg_header_time =  stamp2Sec(msg->header.stamp);
-  double msg_header_time = stamp2Sec(msg->header.stamp) + img_time_offset;
+  // Online TD refinements are additive corrections to the original fixed offset.
+  // Apply scale only to the raw device clock, not to the estimated correction.
+  const double msg_stamp_sec = stamp2Sec(msg->header.stamp);
+  double msg_header_time = img_time_scale * msg_stamp_sec + img_time_offset;
   if (abs(msg_header_time - last_timestamp_img) < 0.001) return;
   RCLCPP_INFO(this->node->get_logger(), "Get image, its header time: %.6f", msg_header_time);
   if (last_timestamp_lidar < 0) return;
@@ -1608,6 +1793,10 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
       meas.lidar_frame_beg_time = lid_header_time_buffer.front();                                                // generate lidar_frame_beg_time
       meas.lidar_frame_end_time = meas.lidar_frame_beg_time + meas.lidar->points.back().curvature / double(1000); // calc lidar scan end time
       guard_cur_lidar_hdr_ = meas.lidar_frame_beg_time; // 坏帧护栏：记录本包最近雷达帧头
+      guard_cur_lidar_gap_ = last_real_lidar_header_ < 0.0
+                                 ? 0.0
+                                 : meas.lidar_frame_beg_time - last_real_lidar_header_;
+      last_real_lidar_header_ = meas.lidar_frame_beg_time;
       meas.pcl_proc_cur = meas.lidar;
       lidar_pushed = true;                                                                                       // flag
     }
@@ -1633,6 +1822,16 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
     }
     lid_raw_data_buffer.pop_front();
     lid_header_time_buffer.pop_front();
+    // ONLY_LIO 在上面的循环里直接消费 IMU；LIVO 分段路径使用另一套簿记。
+    // 同步护栏的窗口覆盖指标，避免把正常整帧误判为 IMU 欠载。
+    if (!m.imu.empty())
+    {
+      const double imu_head_t = stamp2Sec(m.imu.front()->header.stamp);
+      const double imu_tail_t = stamp2Sec(m.imu.back()->header.stamp);
+      guard_imu_head_gap_ = std::max(0.0, imu_head_t - meas.last_lio_update_time);
+      guard_imu_tail_gap_ = std::max(0.0, meas.lidar_frame_end_time - imu_tail_t);
+      last_consumed_imu_t_ = imu_tail_t;
+    }
     mtx_buffer.unlock();
     sig_buffer.notify_all();
 
@@ -1715,59 +1914,294 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
 {
   if (pcl_w_wait_pub->empty()) return;
   PointCloudXYZRGB::Ptr laserCloudWorldRGB(new PointCloudXYZRGB());
+  PointCloudXYZRGB::Ptr laserCloudWorldRGBSave(new PointCloudXYZRGB());
   static int pub_num = 1;
   pub_num++;
 
-  if (LidarMeasures.lio_vio_flg == VIO)
+  bool projection_run = false;
+  size_t colored_points = 0;
+  size_t low_intensity_points = 0;
+  size_t high_intensity_points = 0;
+  size_t occluded_points = 0;
+  size_t no_image_points = 0;
+
+  // 每个 LIO 分段只保存自己的点。图像在 LIO 分段边界上同步：
+  //   * 有 pending 图像：紧接着的 VIO 使用该图像和视觉优化位姿；
+  //   * 边界无图：在 150ms 内找最近的待处理/上一帧图像，并用本段位姿；
+  //   * 超过窗口或没有图像：保留黑色几何，绝不借用较远时刻的 VIO 位姿。
+  // 每段只结算一次；后续 VIO-only 不会重复保存同一段。
+  if (LidarMeasures.lio_vio_flg == LIO)
   {
-    *pcl_wait_pub += *pcl_w_wait_pub;
+    if (!pcl_w_wait_pub_queued_)
+    {
+      *pcl_wait_pub = *pcl_w_wait_pub;
+      pcl_w_wait_pub_queued_ = true;
+    }
+  }
+  else if (LidarMeasures.lio_vio_flg == VIO && !pcl_w_wait_pub_settled_)
+  {
+    if (!pcl_w_wait_pub_queued_)
+    {
+      *pcl_wait_pub = *pcl_w_wait_pub;
+      pcl_w_wait_pub_queued_ = true;
+    }
+  }
+
+  if ((LidarMeasures.lio_vio_flg == LIO && !vio_pending_) ||
+      (LidarMeasures.lio_vio_flg == VIO && !pcl_w_wait_pub_settled_))
+  {
+    if (!pcl_w_wait_pub_queued_)
+    {
+      *pcl_wait_pub = *pcl_w_wait_pub;
+      pcl_w_wait_pub_queued_ = true;
+    }
+
     if(pub_num >= pub_scan_num)
     {
       pub_num = 1;
+      projection_run = true;
       size_t size = pcl_wait_pub->points.size();
+      size_t valid_projection_points = 0;
       laserCloudWorldRGB->reserve(size);
-      // double inv_expo = _state.inv_expo_time;
-      cv::Mat img_rgb = vio_manager->img_rgb;
-      // 只在图像中心 color_crop_ratio×宽高窗口内取色（跟踪仍用全幅）。窗口外丢弃。
-      const bool roi_on = (color_crop_ratio < 1.0) && !img_rgb.empty();
-      const float roi_cx = 0.5f * img_rgb.cols;
-      const float roi_cy = 0.5f * img_rgb.rows;
-      const float roi_hw = 0.5f * img_rgb.cols * (float)color_crop_ratio;
-      const float roi_hh = 0.5f * img_rgb.rows * (float)color_crop_ratio;
+      laserCloudWorldRGBSave->reserve(size);
+
+      cv::Mat img_rgb;
+      double image_age = -1.0;
+      double selected_image_time = -1.0;
+      bool pose_interpolated = false;
+      if (LidarMeasures.lio_vio_flg == VIO)
+      {
+        // 与当前 VIO 帧严格对应的图像和视觉优化位姿。
+        img_rgb = vio_manager->img_rgb;
+        last_color_image_ = img_rgb.clone();
+        last_color_image_time_ = LidarMeasures.measures.back().vio_time;
+        color_Rcw_ = vio_manager->new_frame_->T_f_w_.rotationMatrix();
+        color_Pcw_ = vio_manager->new_frame_->T_f_w_.translation();
+        color_pose_time_ = LidarMeasures.last_lio_update_time;
+        selected_image_time = LidarMeasures.measures.back().vio_time;
+        image_age = 0.0;
+      }
+      else
+      {
+        // 没有恰好落在段边界的图像：在已接收但尚未被 VIO 消费的图像里找
+        // 时间最近的一张（只复制、不弹出），再退回最近处理过的图像。
+        // 默认沿用段末位姿；实验开关可对过去图像插值到图像时刻。
+        const double seg_t = LidarMeasures.last_lio_update_time;
+        const double rs_bulk_shift = rolling_shutter_enable ? (0.5 - rs_anchor_factor) * rs_tr_readout : 0.0;
+        double best_dt = std::numeric_limits<double>::max();
+        double best_t = -1.0;
+        {
+          std::lock_guard<std::mutex> lock(mtx_buffer);
+          for (size_t k = 0; k < img_time_buffer.size() && k < img_buffer.size(); ++k)
+          {
+            const double t = img_time_buffer[k] + exposure_time_init + rs_bulk_shift;
+            if (color_reject_future_image && t > seg_t + 1e-6) continue;
+            const double dt = std::abs(t - seg_t);
+            if (dt < best_dt)
+            {
+              best_dt = dt;
+              best_t = t;
+              if (dt <= color_image_max_age) img_rgb = img_buffer[k].clone();
+            }
+          }
+        }
+        if (best_dt <= color_image_max_age)
+        {
+          image_age = best_dt;
+          selected_image_time = best_t;
+        }
+        else if (!last_color_image_.empty() && last_color_image_time_ > 0.0)
+        {
+          const double past_dt = std::abs(seg_t - last_color_image_time_);
+          if (past_dt <= color_image_max_age)
+          {
+            img_rgb = last_color_image_;
+            image_age = past_dt;
+            selected_image_time = last_color_image_time_;
+          }
+        }
+        M3D Rwi = _state.rot_end;
+        V3D Pwi = _state.pos_end;
+        if (selected_image_time > seg_t + 1e-6) ++color_future_image_total_;
+        if (color_pose_at_image_time && selected_image_time > 0.0 &&
+            selected_image_time <= seg_t + 1e-6)
+        {
+          if (interpolateLioColorPose(selected_image_time, Rwi, Pwi))
+          {
+            pose_interpolated = true;
+            ++color_pose_interp_total_;
+          }
+          else
+          {
+            Rwi = _state.rot_end;
+            Pwi = _state.pos_end;
+            ++color_pose_interp_fallback_total_;
+          }
+        }
+        color_Rcw_ = vio_manager->Rci * Rwi.transpose();
+        color_Pcw_ = -vio_manager->Rci * Rwi.transpose() * Pwi + vio_manager->Pci;
+        color_pose_time_ = pose_interpolated ? selected_image_time : seg_t;
+      }
+
+      const int img_w = img_rgb.empty() ? vio_manager->cam->width() : img_rgb.cols;
+      const int img_h = img_rgb.empty() ? vio_manager->cam->height() : img_rgb.rows;
+      const bool roi_on = color_crop_ratio < 1.0;
+      const float roi_cx = 0.5f * img_w;
+      const float roi_cy = 0.5f * img_h;
+      const float roi_hw = 0.5f * img_w * (float)color_crop_ratio;
+      const float roi_hh = 0.5f * img_h * (float)color_crop_ratio;
+
+      struct Projection
+      {
+        bool valid = false;
+        float u = 0.0f, v = 0.0f, z = 0.0f;
+      };
+      std::vector<Projection> projections(size);
+      cv::Mat zbuf(img_h, img_w, CV_32F, cv::Scalar(std::numeric_limits<float>::max()));
+
+      // 用最近一小段时间的世界几何补全遮挡深度。历史点只参与深度比较，
+      // 不参与当前段取色；因此不会把另一帧的颜色/位姿带进来。
+      if (occlusion_color_test && color_mode == "rgb" && depth_history_window > 0)
+      {
+        const double now_t = LidarMeasures.last_lio_update_time;
+        while (!depth_history_.empty() && now_t - depth_history_.front().time > depth_history_window)
+          depth_history_.pop_front();
+        for (const auto &entry : depth_history_)
+        {
+          for (const auto &p : entry.cloud->points)
+          {
+            V3D pf = color_Rcw_ * V3D(p.x, p.y, p.z) + color_Pcw_;
+            if (pf[2] < 0.1) continue;
+            V2D pc = vio_manager->cam->world2cam(pf);
+            if (!vio_manager->cam->isInFrame(pc.cast<int>(), 1)) continue;
+            const int iu = static_cast<int>(pc[0]);
+            const int iv = static_cast<int>(pc[1]);
+            float &old_z = zbuf.at<float>(iv, iu);
+            if (pf[2] < old_z) old_z = static_cast<float>(pf[2]);
+          }
+        }
+      }
+
+      // 第一遍：仅投影当前 LIO 段，记录每个待着色点的投影。
+      for (size_t i = 0; i < size; ++i)
+      {
+        const auto &p = pcl_wait_pub->points[i];
+        V3D p_w(p.x, p.y, p.z);
+        V3D pf = color_Rcw_ * p_w + color_Pcw_;
+        if (pf[2] < 0 || pf.norm() <= blind_rgb_points) continue;
+
+        V2D pc = vio_manager->cam->world2cam(pf);
+        if (!vio_manager->cam->isInFrame(pc.cast<int>(), 3)) continue;
+        if (roi_on && (pc[0] < roi_cx - roi_hw || pc[0] > roi_cx + roi_hw ||
+                       pc[1] < roi_cy - roi_hh || pc[1] > roi_cy + roi_hh)) continue;
+
+        Projection &pr = projections[i];
+        pr.valid = true;
+        ++valid_projection_points;
+        pr.u = static_cast<float>(pc[0]);
+        pr.v = static_cast<float>(pc[1]);
+        pr.z = static_cast<float>(pf[2]);
+        const int iu = std::max(0, std::min(img_w - 1, static_cast<int>(pc[0])));
+        const int iv = std::max(0, std::min(img_h - 1, static_cast<int>(pc[1])));
+        float &old_z = zbuf.at<float>(iv, iu);
+        if (pr.z < old_z) old_z = pr.z;
+      }
+
+      // 只在同一像素内比较深度。不要用邻域最小深度：地面在掠射角下，
+      // 相邻像素的真实深度差可能超过遮挡阈值，会把正常地面成片误杀。
+      cv::Mat zmin = zbuf;
+
+      // 第二遍：图像取色。遮挡/弱回波只失去颜色，点本身全部保留。
       for (size_t i = 0; i < size; i++)
       {
         PointTypeRGB pointRGB;
         pointRGB.x = pcl_wait_pub->points[i].x;
         pointRGB.y = pcl_wait_pub->points[i].y;
         pointRGB.z = pcl_wait_pub->points[i].z;
+        pointRGB.r = pointRGB.g = pointRGB.b = 0;
+        pointRGB.a = kUncoloredAlpha;
 
-        V3D p_w(pcl_wait_pub->points[i].x, pcl_wait_pub->points[i].y, pcl_wait_pub->points[i].z);
-        V3D pf(vio_manager->new_frame_->w2f(p_w)); if (pf[2] < 0) continue;
-        V2D pc(vio_manager->new_frame_->w2c(p_w));
+        const float intensity = pcl_wait_pub->points[i].intensity;
+        const bool weak_return = min_color_intensity > 0.0 && intensity < min_color_intensity;
+        const bool excessive_return = max_color_intensity > 0.0 && intensity >= max_color_intensity;
+        if (weak_return) ++low_intensity_points;
+        if (excessive_return) ++high_intensity_points;
 
-        if (vio_manager->new_frame_->cam_->isInFrame(pc.cast<int>(), 3)) // 100
+        const Projection &pr = projections[i];
+        bool have_color = false;
+        if (pr.valid)
         {
-          if (roi_on && (pc[0] < roi_cx - roi_hw || pc[0] > roi_cx + roi_hw ||
-                         pc[1] < roi_cy - roi_hh || pc[1] > roi_cy + roi_hh))
-            continue;
-          V3F pixel = vio_manager->getInterpolatedPixel(img_rgb, pc);
-          pointRGB.r = pixel[2];
-          pointRGB.g = pixel[1];
-          pointRGB.b = pixel[0];
-          // pointRGB.r = pixel[2] * inv_expo; pointRGB.g = pixel[1] * inv_expo; pointRGB.b = pixel[0] * inv_expo;
-          // if (pointRGB.r > 255) pointRGB.r = 255; else if (pointRGB.r < 0) pointRGB.r = 0;
-          // if (pointRGB.g > 255) pointRGB.g = 255; else if (pointRGB.g < 0) pointRGB.g = 0;
-          // if (pointRGB.b > 255) pointRGB.b = 255; else if (pointRGB.b < 0) pointRGB.b = 0;
-          if (pf.norm() > blind_rgb_points) laserCloudWorldRGB->push_back(pointRGB);
+          if (color_mode == "depth" || color_mode == "intensity")
+          {
+            float t = 0.0f;
+            if (color_mode == "depth")
+              t = (pr.z - depth_color_min) / std::max(1e-3, depth_color_max - depth_color_min);
+            else
+              t = intensity / std::max(1.0, intensity_color_max);
+            diagnosticColor(t, pointRGB.r, pointRGB.g, pointRGB.b);
+            pointRGB.a = kColorSampledAlpha;
+            have_color = true;
+            ++colored_points;
+          }
+          else if (!weak_return && !excessive_return && !img_rgb.empty())
+          {
+            bool occluded = false;
+            if (occlusion_color_test)
+            {
+              const int iu = std::max(0, std::min(img_w - 1, static_cast<int>(pr.u)));
+              const int iv = std::max(0, std::min(img_h - 1, static_cast<int>(pr.v)));
+              const float zref = zmin.at<float>(iv, iu);
+              const float threshold = zref + occlusion_depth_bias +
+                                       occlusion_rel_depth_bias * zref;
+              if (zref < std::numeric_limits<float>::max() * 0.5f && pr.z > threshold)
+                occluded = true;
+            }
+
+            if (occluded)
+            {
+              ++occluded_points;
+            }
+            else
+            {
+              V2D pc(pr.u, pr.v);
+              V3F pixel = vio_manager->getInterpolatedPixel(img_rgb, pc);
+              pointRGB.r = pixel[2];
+              pointRGB.g = pixel[1];
+              pointRGB.b = pixel[0];
+              pointRGB.a = kColorSampledAlpha;
+              have_color = true;
+              ++colored_points;
+            }
+          }
+        }
+        if (have_color) laserCloudWorldRGB->push_back(pointRGB);
+        if (have_color || keep_uncolored_points)
+        {
+          laserCloudWorldRGBSave->push_back(pointRGB);
+          if (save_color_intensity) color_intensity_save_.push_back(intensity);
         }
       }
+      const double signed_image_lag = selected_image_time > 0.0
+          ? LidarMeasures.last_lio_update_time - selected_image_time : -1.0;
+      if (color_debug_log && LidarMeasures.lio_vio_flg == LIO)
+      {
+        RCLCPP_INFO(this->node->get_logger(),
+                    "[ColorPose] seg=%.6f img_lag=%+.4f interp=%d pose_t=%.6f age=%.3f "
+                    "interp_ok=%ld fallback=%ld future=%ld",
+                    LidarMeasures.last_lio_update_time, signed_image_lag, pose_interpolated ? 1 : 0,
+                    color_pose_time_, image_age, color_pose_interp_total_,
+                    color_pose_interp_fallback_total_, color_future_image_total_);
+      }
+      RCLCPP_INFO_THROTTLE(this->node->get_logger(), *this->node->get_clock(), 5000,
+                           "[Color] mode=%s I=[%.1f,%.1f) occ=%d age=%.3f lag=%+.3f interp=%d queued=%zu visible=%zu colored=%zu weak=%zu high=%zu occluded=%zu published=%zu saved=%zu",
+                           color_mode.c_str(), min_color_intensity,
+                           max_color_intensity > 0.0 ? max_color_intensity : 256.0,
+                           occlusion_color_test ? 1 : 0,
+                           image_age, signed_image_lag, pose_interpolated ? 1 : 0,
+                           size, valid_projection_points, colored_points, low_intensity_points,
+                           high_intensity_points, occluded_points,
+                           laserCloudWorldRGB->size(), laserCloudWorldRGBSave->size());
     }
-  }
-  else if (filter_size_surf_min <= 0.0 && LidarMeasures.lio_vio_flg == LIO)
-  {
-    // 全量模式：VIO 只在部分时刻触发，LIO 扫描先缓存，等下一次 VIO 一并着色，
-    // 避免"某次 VIO 恰好只有小半个扫描可着色"导致成片丢点。
-    *pcl_wait_pub += *pcl_w_wait_pub;
   }
 
   /*** Publish Frame ***/
@@ -1805,7 +2239,7 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
       case 0: /** world frame **/
         if (slam_mode_ == LIVO)
         {
-          *pcl_wait_save += *laserCloudWorldRGB;
+          *pcl_wait_save += *laserCloudWorldRGBSave;
         }
         else
         {
@@ -1897,8 +2331,20 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
     }
   }
 
-  if(laserCloudWorldRGB->size() > 0)  PointCloudXYZI().swap(*pcl_wait_pub); 
-  if(LidarMeasures.lio_vio_flg == VIO)  PointCloudXYZI().swap(*pcl_w_wait_pub);
+  // Only clear after the queued points were actually traversed by a projection.
+  // Otherwise an image-less/incomplete VIO attempt must not lose LIO geometry.
+  if (projection_run)
+  {
+    if (occlusion_color_test && depth_history_window > 0 && !pcl_wait_pub->empty())
+    {
+      PointCloudXYZI::Ptr history_cloud(new PointCloudXYZI(*pcl_wait_pub));
+      depth_history_.push_back({history_cloud, LidarMeasures.last_lio_update_time});
+    }
+    PointCloudXYZI().swap(*pcl_wait_pub);
+    pcl_w_wait_pub_queued_ = false;
+    pcl_w_wait_pub_settled_ = true;
+  }
+  if(LidarMeasures.lio_vio_flg == VIO || projection_run) PointCloudXYZI().swap(*pcl_w_wait_pub);
 }
 
 void LIVMapper::publish_visual_sub_map(const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr &pubSubVisualMap)

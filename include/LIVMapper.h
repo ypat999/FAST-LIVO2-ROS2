@@ -30,6 +30,13 @@ which is included as part of this source code package.
 class LIVMapper
 {
 public:
+  struct LidarPoseSample
+  {
+    double t = -1.0;
+    M3D R = M3D::Identity();
+    V3D p = V3D::Zero();
+  };
+
   LIVMapper(rclcpp::Node::SharedPtr &node, std::string node_name);
   ~LIVMapper();
   void initializeSubscribersAndPublishers(rclcpp::Node::SharedPtr &nh, image_transport::ImageTransport &it_);
@@ -49,6 +56,7 @@ public:
   bool prepareLivoVioMeasure(LidarMeasureGroup &meas);
   bool prepareLivoVioOnlyMeasure(LidarMeasureGroup &meas, double img_t);
   void prop_imu_once(StatesGroup &imu_prop_state, const double dt, V3D acc_avr, V3D angvel_avr);
+  bool interpolateLioColorPose(double t, M3D &Rwi, V3D &Pwi) const;
   void imu_prop_callback();
   void transformLidar(const Eigen::Matrix3d rot, const Eigen::Vector3d t, const PointCloudXYZI::Ptr &input_cloud, PointCloudXYZI::Ptr &trans_cloud);
   void pointBodyToWorld(const PointType &pi, PointType &po);
@@ -150,6 +158,57 @@ public:
   bool cur_scan_first_segment_ = false;
 
   int pub_scan_num = 1;
+  // Keep every queued world point in the RGB save cloud. Points without a valid
+  // image observation are stored as black instead of being silently dropped.
+  bool keep_uncolored_points = true;
+  // Livox reflectivity/intensity is carried by pcl_wait_pub. Weak returns are
+  // usually ground multipath / dust; below this value they are kept as black
+  // geometry but never sampled from the image. <=0 disables the gate.
+  double min_color_intensity = 0.0;
+  // Optional upper reflectivity gate. >0 rejects I>=max_color_intensity for
+  // image sampling. Geometry is always retained; <=0 disables the upper gate.
+  double max_color_intensity = 0.0;
+  // Diagnostic only: dump one raw intensity per saved RGB point, in identical
+  // order, so threshold A/B variants can be regenerated without another replay.
+  bool save_color_intensity = false;
+  std::vector<float> color_intensity_save_;
+  // rgb: project image colour. depth: colour by camera-frame z (diagnostic).
+  // intensity: colour by reflectivity (diagnostic). Geometry is never removed.
+  std::string color_mode = "rgb";
+  double depth_color_min = 1.0;
+  double depth_color_max = 12.0;
+  double intensity_color_max = 80.0;
+  // Per-image depth test before sampling RGB. A point behind a nearer return
+  // is kept in the geometry cloud but does not inherit the foreground colour.
+  bool occlusion_color_test = true;
+  double occlusion_depth_bias = 0.12;
+  double occlusion_rel_depth_bias = 0.02;
+  // Reuse the nearest already-processed image for the adjacent LIO segment,
+  // but always project that segment with its own LIO-end pose.
+  double color_image_max_age = 0.15;
+  // For an LIO segment borrowing a past image, project at the image-time
+  // camera pose interpolated from adjacent LIO states. This affects coloring
+  // only; it never rewrites the EKF or map. Disabled preserves old behavior.
+  bool color_pose_at_image_time = false;
+  double color_pose_interp_max_gap = 0.25;
+  bool color_reject_future_image = false;
+  bool color_debug_log = false;
+  std::deque<LidarPoseSample> color_lio_pose_history_;
+  long color_pose_interp_total_ = 0;
+  long color_pose_interp_fallback_total_ = 0;
+  long color_future_image_total_ = 0;
+  cv::Mat last_color_image_;
+  double last_color_image_time_ = -1.0;
+  M3D color_Rcw_ = M3D::Identity();
+  V3D color_Pcw_ = V3D::Zero();
+  double color_pose_time_ = -1.0;
+  struct DepthHistoryEntry
+  {
+    PointCloudXYZI::Ptr cloud;
+    double time = -1.0;
+  };
+  std::deque<DepthHistoryEntry> depth_history_;
+  double depth_history_window = 0.30;
 
   StatesGroup imu_propagate, latest_ekf_state;
 
@@ -183,6 +242,9 @@ public:
   bool undistort_en = true;
   std::vector<double> cam_dist_coeffs;
   double img_time_offset = 0.0;
+  // Optional affine clock mapping: t_lidar = img_time_scale * t_img_raw + img_time_offset.
+  // Scale 1.0 keeps the legacy fixed-offset behavior unchanged.
+  double img_time_scale = 1.0;
   bool rolling_shutter_enable = false;
   double rs_tr_readout = 0.0;
   double rs_anchor_factor = 0.5;
@@ -220,6 +282,8 @@ public:
   PointCloudXYZI::Ptr feats_down_world;
   PointCloudXYZI::Ptr pcl_w_wait_pub;
   PointCloudXYZI::Ptr pcl_wait_pub;
+  bool pcl_w_wait_pub_queued_ = false;
+  bool pcl_w_wait_pub_settled_ = false;
   PointCloudXYZRGB::Ptr pcl_wait_save;
   PointCloudXYZI::Ptr pcl_wait_save_intensity;
 
