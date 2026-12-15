@@ -66,12 +66,16 @@ enum EKF_STATE
 struct MeasureGroup
 {
   double vio_time;
+  // Actual camera-frame timestamp of img. vio_time is also used as a LIO
+  // segment boundary, so it is not always identical to the image timestamp.
+  double img_time;
   double lio_time;
   deque<sensor_msgs::msg::Imu::ConstSharedPtr> imu;
   cv::Mat img;
   MeasureGroup()
   {
     vio_time = 0.0;
+    img_time = -1.0;
     lio_time = 0.0;
   };
 };

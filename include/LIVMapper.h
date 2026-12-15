@@ -57,6 +57,7 @@ public:
   bool prepareLivoVioOnlyMeasure(LidarMeasureGroup &meas, double img_t);
   void prop_imu_once(StatesGroup &imu_prop_state, const double dt, V3D acc_avr, V3D angvel_avr);
   bool interpolateLioColorPose(double t, M3D &Rwi, V3D &Pwi) const;
+  bool selectColorImageByOffset(double base_t, cv::Mat &selected, double &selected_t);
   void imu_prop_callback();
   void transformLidar(const Eigen::Matrix3d rot, const Eigen::Vector3d t, const PointCloudXYZI::Ptr &input_cloud, PointCloudXYZI::Ptr &trans_cloud);
   void pointBodyToWorld(const PointType &pi, PointType &po);
@@ -138,6 +139,7 @@ public:
   bool vio_isolated_ = false;
   cv::Mat vio_pending_img_;
   double vio_pending_time_ = -1.0;
+  double vio_pending_img_time_ = -1.0;
   double vio_gap_anchor_time_ = -1.0;
   long lio_executed_total_ = 0;
   long vio_accepted_total_ = 0;
@@ -186,6 +188,19 @@ public:
   // Reuse the nearest already-processed image for the adjacent LIO segment,
   // but always project that segment with its own LIO-end pose.
   double color_image_max_age = 0.15;
+  // Relative index in the received camera-image sequence: 0 = selected/base
+  // image, -1 = previous image, +1 = next image. Coloring only; VIO and state
+  // estimation keep consuming their original image at the original timestamp.
+  int color_image_frame_offset = 0;
+  int color_image_history_size = 64;
+  long color_image_shift_missing_total_ = 0;
+  long color_image_shift_applied_total_ = 0;
+  struct ColorImageSample
+  {
+    double t = -1.0;
+    cv::Mat image;
+  };
+  std::deque<ColorImageSample> color_image_history_;
   // For an LIO segment borrowing a past image, project at the image-time
   // camera pose interpolated from adjacent LIO states. This affects coloring
   // only; it never rewrites the EKF or map. Disabled preserves old behavior.
@@ -199,6 +214,7 @@ public:
   long color_future_image_total_ = 0;
   cv::Mat last_color_image_;
   double last_color_image_time_ = -1.0;
+  double last_color_image_actual_time_ = -1.0;
   M3D color_Rcw_ = M3D::Identity();
   V3D color_Pcw_ = V3D::Zero();
   double color_pose_time_ = -1.0;

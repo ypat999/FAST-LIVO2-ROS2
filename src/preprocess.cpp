@@ -191,7 +191,11 @@ void Preprocess::avia_handler(const livox_custom_msg::CustomMsg::SharedPtr &msg)
 
         if (valid_num % point_filter_num == 0)
         {
-          if (pl_full[i].x * pl_full[i].x + pl_full[i].y * pl_full[i].y + pl_full[i].z * pl_full[i].z >= blind_sqr)
+          // blind=0 disables range gating. Keep only finite, non-zero returns:
+          // MID360 uses (0,0,0) for invalid/no-return measurements.
+          if (std::isfinite(pl_full[i].x) && std::isfinite(pl_full[i].y) &&
+              std::isfinite(pl_full[i].z) &&
+              pl_full[i].x * pl_full[i].x + pl_full[i].y * pl_full[i].y + pl_full[i].z * pl_full[i].z > blind_sqr)
           {
             pl_surf.push_back(pl_full[i]);
             // if (i % 100 == 0 || i == 0) printf("pl_full[i].curvature: %f \n",

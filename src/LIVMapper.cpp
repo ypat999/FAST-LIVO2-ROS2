@@ -26,6 +26,21 @@ namespace {
 constexpr uint8_t kColorSampledAlpha = 255;
 constexpr uint8_t kUncoloredAlpha = 254;
 
+// #region debug-point A:pose-evidence
+bool poseDiagEnabled()
+{
+  static const bool enabled = std::getenv("LIVO_POSE_DIAG") != nullptr;
+  return enabled;
+}
+
+void poseDiagQuat(const M3D &R, double &qx, double &qy, double &qz, double &qw)
+{
+  Eigen::Quaterniond q(R);
+  q.normalize();
+  qx = q.x(); qy = q.y(); qz = q.z(); qw = q.w();
+}
+// #endregion
+
 // TURBO LUT: low t is blue/purple, high t is red/yellow.
 void diagnosticColor(float t, uint8_t &r, uint8_t &g, uint8_t &b)
 {
@@ -170,6 +185,8 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
   this->node->declare_parameter<double>("publish.occlusion_depth_bias", 0.12);
   this->node->declare_parameter<double>("publish.occlusion_rel_depth_bias", 0.02);
   this->node->declare_parameter<double>("publish.color_image_max_age", 0.15);
+  this->node->declare_parameter<int>("publish.color_image_frame_offset", 0);
+  this->node->declare_parameter<int>("publish.color_image_history_size", 64);
   this->node->declare_parameter<bool>("publish.color_pose_at_image_time", false);
   this->node->declare_parameter<double>("publish.color_pose_interp_max_gap", 0.25);
   this->node->declare_parameter<bool>("publish.color_reject_future_image", false);
@@ -269,6 +286,9 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
   this->node->get_parameter("publish.occlusion_depth_bias", occlusion_depth_bias);
   this->node->get_parameter("publish.occlusion_rel_depth_bias", occlusion_rel_depth_bias);
   this->node->get_parameter("publish.color_image_max_age", color_image_max_age);
+  this->node->get_parameter("publish.color_image_frame_offset", color_image_frame_offset);
+  this->node->get_parameter("publish.color_image_history_size", color_image_history_size);
+  color_image_history_size = std::max(8, color_image_history_size);
   this->node->get_parameter("publish.color_pose_at_image_time", color_pose_at_image_time);
   this->node->get_parameter("publish.color_pose_interp_max_gap", color_pose_interp_max_gap);
   this->node->get_parameter("publish.color_reject_future_image", color_reject_future_image);
@@ -575,7 +595,51 @@ void LIVMapper::handleVIO()
   }
 
   ++vio_accepted_total_;
+  // #region debug-point C:vio-before-after
+  if (poseDiagEnabled())
+  {
+    double qx, qy, qz, qw;
+    poseDiagQuat(_state.rot_end, qx, qy, qz, qw);
+    RCLCPP_INFO(this->node->get_logger(),
+                "[POSEDIAG] ev=vio_before seg=%.6f img=%.6f img_actual=%.6f p=%.9f %.9f %.9f q=%.9f %.9f %.9f %.9f pv=%zu",
+                LidarMeasures.last_lio_update_time, LidarMeasures.measures.back().vio_time,
+                LidarMeasures.measures.back().img_time, _state.pos_end.x(), _state.pos_end.y(),
+                _state.pos_end.z(), qx, qy, qz, qw, _pv_list.size());
+  }
+  // #endregion
   vio_manager->processFrame(LidarMeasures.measures.back().img, _pv_list, voxelmap_manager->voxel_map_, LidarMeasures.measures.back().vio_time - _first_lidar_time);
+  // #region debug-point C:vio-before-after
+  if (poseDiagEnabled())
+  {
+    double qx, qy, qz, qw;
+    double cqx, cqy, cqz, cqw;
+    poseDiagQuat(_state.rot_end, qx, qy, qz, qw);
+    const V3D cp = vio_manager->new_frame_->T_f_w_.translation();
+    const M3D cR = vio_manager->new_frame_->T_f_w_.rotationMatrix();
+    const V3D cwi = -cR.transpose() * cp;
+    poseDiagQuat(cR.transpose(), cqx, cqy, cqz, cqw);
+    RCLCPP_INFO(this->node->get_logger(),
+                "[POSEDIAG] ev=vio_after seg=%.6f img=%.6f p=%.9f %.9f %.9f q=%.9f %.9f %.9f %.9f cam_center=%.9f %.9f %.9f cam_q=%.9f %.9f %.9f %.9f points=%zu",
+                LidarMeasures.last_lio_update_time, LidarMeasures.measures.back().vio_time,
+                _state.pos_end.x(), _state.pos_end.y(), _state.pos_end.z(), qx, qy, qz, qw,
+                cwi.x(), cwi.y(), cwi.z(), cqx, cqy, cqz, cqw, pcl_wait_pub->size());
+  }
+  // #endregion
+
+  if (color_pose_at_image_time)
+  {
+    const double pose_t = LidarMeasures.last_lio_update_time;
+    for (auto it = color_lio_pose_history_.rbegin(); it != color_lio_pose_history_.rend(); ++it)
+    {
+      if (std::abs(it->t - pose_t) < 1e-6)
+      {
+        it->R = _state.rot_end;
+        it->p = _state.pos_end;
+        break;
+      }
+      if (it->t < pose_t - 1e-6) break;
+    }
+  }
 
   if (vio_manager->td_estimate_enable && vio_manager->td_step_pending != 0.0)
   {
@@ -778,6 +842,22 @@ void LIVMapper::handleLIO()
   // segment still has to be queued exactly once by publish_frame_world().
   pcl_w_wait_pub_queued_ = false;
   pcl_w_wait_pub_settled_ = false;
+
+  // #region debug-point A:lio-world-transform
+  if (poseDiagEnabled())
+  {
+    double qx, qy, qz, qw;
+    poseDiagQuat(_state.rot_end, qx, qy, qz, qw);
+    const auto &b0 = laserCloudFullRes->points.front();
+    const auto &w0 = laserCloudWorld->points.front();
+    RCLCPP_INFO(this->node->get_logger(),
+                "[POSEDIAG] ev=lio_world seg=%.6f scan_hdr=%.6f next=%zu/%zu n=%d saved_before=%zu p=%.9f %.9f %.9f q=%.9f %.9f %.9f %.9f body0=%.6f %.6f %.6f world0=%.6f %.6f %.6f",
+                LidarMeasures.last_lio_update_time, cur_scan_header_, cur_scan_next_,
+                cur_scan_cloud_ ? cur_scan_cloud_->size() : 0, size, pcl_wait_save->size(),
+                _state.pos_end.x(), _state.pos_end.y(), _state.pos_end.z(), qx, qy, qz, qw,
+                b0.x, b0.y, b0.z, w0.x, w0.y, w0.z);
+  }
+  // #endregion
 
   publish_frame_world(pubLaserCloudFullRes, vio_manager);
 
@@ -1014,22 +1094,26 @@ void LIVMapper::run(rclcpp::Node::SharedPtr &node)
   }
 
   // Flush the last LIO segment if playback ends before its matching VIO frame.
-  // It has no image observation yet, but must not disappear from the raw map.
+  // Uncolored points are appended only when keep_uncolored_points is enabled;
+  // otherwise the saved map must contain successfully colored points only.
   if (pcd_save_en && img_en && pcd_save_interval < 0 && !pcl_wait_pub->empty())
   {
-    PointCloudXYZRGB::Ptr tail(new PointCloudXYZRGB());
-    tail->reserve(pcl_wait_pub->size());
-    if (save_color_intensity) color_intensity_save_.reserve(color_intensity_save_.size() + pcl_wait_pub->size());
-    for (const auto &p : pcl_wait_pub->points)
+    if (keep_uncolored_points)
     {
-      PointTypeRGB rgb;
-      rgb.x = p.x; rgb.y = p.y; rgb.z = p.z;
-      rgb.r = rgb.g = rgb.b = 0;
-      rgb.a = kUncoloredAlpha;
-      tail->push_back(rgb);
-      if (save_color_intensity) color_intensity_save_.push_back(p.intensity);
+      PointCloudXYZRGB::Ptr tail(new PointCloudXYZRGB());
+      tail->reserve(pcl_wait_pub->size());
+      if (save_color_intensity) color_intensity_save_.reserve(color_intensity_save_.size() + pcl_wait_pub->size());
+      for (const auto &p : pcl_wait_pub->points)
+      {
+        PointTypeRGB rgb;
+        rgb.x = p.x; rgb.y = p.y; rgb.z = p.z;
+        rgb.r = rgb.g = rgb.b = 0;
+        rgb.a = kUncoloredAlpha;
+        tail->push_back(rgb);
+        if (save_color_intensity) color_intensity_save_.push_back(p.intensity);
+      }
+      *pcl_wait_save += *tail;
     }
-    *pcl_wait_save += *tail;
     PointCloudXYZI().swap(*pcl_wait_pub);
     pcl_w_wait_pub_queued_ = false;
     pcl_w_wait_pub_settled_ = false;
@@ -1071,6 +1155,75 @@ bool LIVMapper::interpolateLioColorPose(double t, M3D &Rwi, V3D &Pwi) const
   qr.normalize();
   Rwi = qr.toRotationMatrix();
   Pwi = (1.0 - a) * lower->p + a * upper->p;
+  return true;
+}
+
+bool LIVMapper::selectColorImageByOffset(double base_t, cv::Mat &selected, double &selected_t)
+{
+  selected.release();
+  selected_t = -1.0;
+  if (color_image_frame_offset == 0) return false;
+  if (base_t <= 0.0)
+  {
+    ++color_image_shift_missing_total_;
+    return false;
+  }
+
+  std::lock_guard<std::mutex> lock(mtx_buffer);
+  if (color_image_history_.empty())
+  {
+    ++color_image_shift_missing_total_;
+    return false;
+  }
+
+  size_t base_i = 0;
+  double best_dt = std::numeric_limits<double>::max();
+  for (size_t i = 0; i < color_image_history_.size(); ++i)
+  {
+    const double dt = std::abs(color_image_history_[i].t - base_t);
+    if (dt < best_dt)
+    {
+      best_dt = dt;
+      base_i = i;
+    }
+  }
+  // The base image itself must be in this same received-frame history.
+  if (best_dt > 0.02)
+  {
+    ++color_image_shift_missing_total_;
+    if (color_image_shift_missing_total_ <= 10 || color_image_shift_missing_total_ % 200 == 0)
+      RCLCPP_WARN(this->node->get_logger(),
+                  "[ColorImage] base image not in history: base=%.6f nearest_dt=%.4f k=%d missing=%ld",
+                  base_t, best_dt, color_image_frame_offset, color_image_shift_missing_total_);
+    return false;
+  }
+
+  const long target = static_cast<long>(base_i) + color_image_frame_offset;
+  if (target < 0 || target >= static_cast<long>(color_image_history_.size()))
+  {
+    ++color_image_shift_missing_total_;
+    if (color_image_shift_missing_total_ <= 10 || color_image_shift_missing_total_ % 200 == 0)
+      RCLCPP_WARN(this->node->get_logger(),
+                  "[ColorImage] requested frame unavailable: base=%.6f base_index=%zu k=%d history=%zu missing=%ld",
+                  base_t, base_i, color_image_frame_offset, color_image_history_.size(),
+                  color_image_shift_missing_total_);
+    return false;
+  }
+
+  const auto &sample = color_image_history_[static_cast<size_t>(target)];
+  if (sample.image.empty())
+  {
+    ++color_image_shift_missing_total_;
+    return false;
+  }
+  selected = sample.image.clone();
+  selected_t = sample.t;
+  ++color_image_shift_applied_total_;
+  if (color_image_shift_applied_total_ <= 10 || color_image_shift_applied_total_ % 200 == 0)
+    RCLCPP_INFO(this->node->get_logger(),
+                "[ColorImage] base=%.6f selected=%.6f dt=%+.4f k=%d ok=%ld missing=%ld",
+                base_t, selected_t, selected_t - base_t, color_image_frame_offset,
+                color_image_shift_applied_total_, color_image_shift_missing_total_);
   return true;
 }
 
@@ -1454,6 +1607,15 @@ void LIVMapper::img_cbk(const sensor_msgs::msg::Image::ConstSharedPtr &msg_in)
     }
   }
 
+  if (color_image_frame_offset != 0)
+  {
+    const double rs_bulk_shift = rolling_shutter_enable ? (0.5 - rs_anchor_factor) * rs_tr_readout : 0.0;
+    const double actual_img_t = img_time_correct + exposure_time_init + rs_bulk_shift;
+    color_image_history_.push_back({actual_img_t, img_cur.clone()});
+    while (static_cast<int>(color_image_history_.size()) > color_image_history_size)
+      color_image_history_.pop_front();
+  }
+
   img_buffer.push_back(img_cur);
   img_time_buffer.push_back(img_time_correct);
 
@@ -1481,6 +1643,7 @@ bool LIVMapper::prepareLivoVioMeasure(LidarMeasureGroup &meas)
 
   struct MeasureGroup m;
   m.vio_time = vio_pending_time_;
+  m.img_time = vio_pending_img_time_;
   m.lio_time = meas.last_lio_update_time;
   m.img = vio_pending_img_;
   meas.measures.clear();
@@ -1488,6 +1651,7 @@ bool LIVMapper::prepareLivoVioMeasure(LidarMeasureGroup &meas)
 
   vio_pending_img_.release();
   vio_pending_time_ = -1.0;
+  vio_pending_img_time_ = -1.0;
   vio_pending_ = false;
   vio_gap_anchor_time_ = m.vio_time;
   meas.lio_vio_flg = VIO;
@@ -1503,6 +1667,7 @@ bool LIVMapper::prepareLivoVioOnlyMeasure(LidarMeasureGroup &meas, double img_t)
   const double prop_beg = meas.last_lio_update_time;
   struct MeasureGroup m;
   m.vio_time = img_t;
+  m.img_time = img_t;
   m.lio_time = prop_beg;
   m.img = img_buffer.front();
   double last_dequeued_imu_t = last_consumed_imu_t_;
@@ -1757,6 +1922,7 @@ bool LIVMapper::prepareLivoLioMeasure(LidarMeasureGroup &meas)
   {
     vio_pending_img_ = img_buffer.front();
     vio_pending_time_ = boundary;
+    vio_pending_img_time_ = img_time_buffer.front() + exposure_time_init + rs_bulk_shift;
     vio_pending_ = true;
     img_buffer.pop_front();
     img_time_buffer.pop_front();
@@ -1968,6 +2134,7 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
       cv::Mat img_rgb;
       double image_age = -1.0;
       double selected_image_time = -1.0;
+      double base_image_time = -1.0;
       bool pose_interpolated = false;
       if (LidarMeasures.lio_vio_flg == VIO)
       {
@@ -1975,10 +2142,13 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
         img_rgb = vio_manager->img_rgb;
         last_color_image_ = img_rgb.clone();
         last_color_image_time_ = LidarMeasures.measures.back().vio_time;
+        last_color_image_actual_time_ = LidarMeasures.measures.back().img_time > 0.0
+            ? LidarMeasures.measures.back().img_time : LidarMeasures.measures.back().vio_time;
         color_Rcw_ = vio_manager->new_frame_->T_f_w_.rotationMatrix();
         color_Pcw_ = vio_manager->new_frame_->T_f_w_.translation();
         color_pose_time_ = LidarMeasures.last_lio_update_time;
         selected_image_time = LidarMeasures.measures.back().vio_time;
+        base_image_time = last_color_image_actual_time_;
         image_age = 0.0;
       }
       else
@@ -2009,6 +2179,7 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
         {
           image_age = best_dt;
           selected_image_time = best_t;
+          base_image_time = best_t;
         }
         else if (!last_color_image_.empty() && last_color_image_time_ > 0.0)
         {
@@ -2018,6 +2189,8 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
             img_rgb = last_color_image_;
             image_age = past_dt;
             selected_image_time = last_color_image_time_;
+            base_image_time = last_color_image_actual_time_ > 0.0
+                ? last_color_image_actual_time_ : last_color_image_time_;
           }
         }
         M3D Rwi = _state.rot_end;
@@ -2041,6 +2214,51 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
         color_Rcw_ = vio_manager->Rci * Rwi.transpose();
         color_Pcw_ = -vio_manager->Rci * Rwi.transpose() * Pwi + vio_manager->Pci;
         color_pose_time_ = pose_interpolated ? selected_image_time : seg_t;
+      }
+
+      if (color_image_frame_offset != 0 && base_image_time > 0.0)
+      {
+        cv::Mat shifted_image;
+        double shifted_time = -1.0;
+        if (selectColorImageByOffset(base_image_time, shifted_image, shifted_time))
+        {
+          img_rgb = shifted_image;
+          selected_image_time = shifted_time;
+        }
+        else
+        {
+          // Do not silently fall back to k=0: a missing requested frame must
+          // result in uncolored geometry and visible counters in the log.
+          img_rgb.release();
+          selected_image_time = -1.0;
+        }
+
+        // Optional experiment: project the actually selected image at its own
+        // timestamp. Disabled by default so k=-1 retains the prior baseline
+        // behavior when testing another variable such as camera extrinsic.
+        if (color_pose_at_image_time && !img_rgb.empty() && selected_image_time > 0.0)
+        {
+          M3D shifted_Rwi;
+          V3D shifted_Pwi;
+          if (interpolateLioColorPose(selected_image_time, shifted_Rwi, shifted_Pwi))
+          {
+            color_Rcw_ = vio_manager->Rci * shifted_Rwi.transpose();
+            color_Pcw_ = -vio_manager->Rci * shifted_Rwi.transpose() * shifted_Pwi + vio_manager->Pci;
+            color_pose_time_ = selected_image_time;
+            pose_interpolated = true;
+            ++color_pose_interp_total_;
+          }
+          else
+          {
+            img_rgb.release();
+            selected_image_time = -1.0;
+            ++color_pose_interp_fallback_total_;
+            RCLCPP_WARN_THROTTLE(this->node->get_logger(), *this->node->get_clock(), 5000,
+                                 "[ColorPose] no history for shifted image: seg=%.6f selected=%.6f k=%d; geometry kept uncolored",
+                                 LidarMeasures.last_lio_update_time, selected_image_time,
+                                 color_image_frame_offset);
+          }
+        }
       }
 
       const int img_w = img_rgb.empty() ? vio_manager->cam->width() : img_rgb.cols;
@@ -2174,8 +2392,16 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
             }
           }
         }
-        if (have_color) laserCloudWorldRGB->push_back(pointRGB);
-        if (have_color || keep_uncolored_points)
+        // Save exactly the published colored cloud. With
+        // keep_uncolored_points=false this guarantees there are no black
+        // placeholders and no divergence between ROS output and the PCD map.
+        if (have_color)
+        {
+          laserCloudWorldRGB->push_back(pointRGB);
+          laserCloudWorldRGBSave->push_back(pointRGB);
+          if (save_color_intensity) color_intensity_save_.push_back(intensity);
+        }
+        else if (keep_uncolored_points)
         {
           laserCloudWorldRGBSave->push_back(pointRGB);
           if (save_color_intensity) color_intensity_save_.push_back(intensity);
@@ -2183,6 +2409,23 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
       }
       const double signed_image_lag = selected_image_time > 0.0
           ? LidarMeasures.last_lio_update_time - selected_image_time : -1.0;
+      // #region debug-point C:color-projection-pose
+      if (poseDiagEnabled())
+      {
+        double cqx, cqy, cqz, cqw;
+        const V3D color_cwi = -color_Rcw_.transpose() * color_Pcw_;
+        poseDiagQuat(color_Rcw_.transpose(), cqx, cqy, cqz, cqw);
+        RCLCPP_INFO(this->node->get_logger(),
+                    "[POSEDIAG] ev=color_project seg=%.6f phase=%s source=%s saved_before=%zu n=%zu visible=%zu colored=%zu occluded=%zu base=%.6f selected=%.6f pose_t=%.6f interp=%d img_age=%.4f cam_center=%.9f %.9f %.9f cam_q=%.9f %.9f %.9f %.9f",
+                    LidarMeasures.last_lio_update_time,
+                    LidarMeasures.lio_vio_flg == VIO ? "VIO" : "LIO",
+                    LidarMeasures.lio_vio_flg == VIO ? "vio_opt" : "lio_or_interp",
+                    pcl_wait_save->size(), size, valid_projection_points, colored_points,
+                    occluded_points, base_image_time, selected_image_time, color_pose_time_,
+                    pose_interpolated ? 1 : 0, image_age, color_cwi.x(), color_cwi.y(),
+                    color_cwi.z(), cqx, cqy, cqz, cqw);
+      }
+      // #endregion
       if (color_debug_log && LidarMeasures.lio_vio_flg == LIO)
       {
         RCLCPP_INFO(this->node->get_logger(),
