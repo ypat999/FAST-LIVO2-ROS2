@@ -184,6 +184,10 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
   this->node->declare_parameter<bool>("publish.occlusion_color_test", true);
   this->node->declare_parameter<double>("publish.occlusion_depth_bias", 0.12);
   this->node->declare_parameter<double>("publish.occlusion_rel_depth_bias", 0.02);
+  this->node->declare_parameter<bool>("publish.occlusion_edge_test", true);
+  this->node->declare_parameter<int>("publish.occlusion_edge_radius", 2);
+  this->node->declare_parameter<bool>("publish.occlusion_surface_test", true);
+  this->node->declare_parameter<double>("publish.occlusion_surface_max_edge_px", 14.0);
   this->node->declare_parameter<double>("publish.color_image_max_age", 0.15);
   this->node->declare_parameter<int>("publish.color_image_frame_offset", 0);
   this->node->declare_parameter<int>("publish.color_image_history_size", 64);
@@ -285,6 +289,11 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
   this->node->get_parameter("publish.occlusion_color_test", occlusion_color_test);
   this->node->get_parameter("publish.occlusion_depth_bias", occlusion_depth_bias);
   this->node->get_parameter("publish.occlusion_rel_depth_bias", occlusion_rel_depth_bias);
+  this->node->get_parameter("publish.occlusion_edge_test", occlusion_edge_test);
+  this->node->get_parameter("publish.occlusion_edge_radius", occlusion_edge_radius);
+  occlusion_edge_radius = std::max(1, std::min(5, occlusion_edge_radius));
+  this->node->get_parameter("publish.occlusion_surface_test", occlusion_surface_test);
+  this->node->get_parameter("publish.occlusion_surface_max_edge_px", occlusion_surface_max_edge_px);
   this->node->get_parameter("publish.color_image_max_age", color_image_max_age);
   this->node->get_parameter("publish.color_image_frame_offset", color_image_frame_offset);
   this->node->get_parameter("publish.color_image_history_size", color_image_history_size);
@@ -2083,12 +2092,23 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
   PointCloudXYZRGB::Ptr laserCloudWorldRGBSave(new PointCloudXYZRGB());
   static int pub_num = 1;
   pub_num++;
+  const bool color_profile = std::getenv("LIVO_COLOR_PROFILE") != nullptr;
+  const auto profile_start = std::chrono::steady_clock::now();
+  auto profile_mark = [&](const char *stage, size_t count = 0) {
+    if (!color_profile) return;
+    const auto now = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(now - profile_start).count();
+    fprintf(stderr, "[ColorProfile] t=%.6f stage=%s count=%zu elapsed_ms=%.1f\n",
+            LidarMeasures.last_lio_update_time, stage, count, ms);
+  };
 
   bool projection_run = false;
   size_t colored_points = 0;
   size_t low_intensity_points = 0;
   size_t high_intensity_points = 0;
   size_t occluded_points = 0;
+  size_t edge_occluded_points = 0;
+  size_t surface_occluded_points = 0;
   size_t no_image_points = 0;
 
   // 每个 LIO 分段只保存自己的点。图像在 LIO 分段边界上同步：
@@ -2275,7 +2295,9 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
         float u = 0.0f, v = 0.0f, z = 0.0f;
       };
       std::vector<Projection> projections(size);
+      profile_mark("begin", size);
       cv::Mat zbuf(img_h, img_w, CV_32F, cv::Scalar(std::numeric_limits<float>::max()));
+      cv::Mat surface_depth(img_h, img_w, CV_32F, cv::Scalar(std::numeric_limits<float>::max()));
 
       // 用最近一小段时间的世界几何补全遮挡深度。历史点只参与深度比较，
       // 不参与当前段取色；因此不会把另一帧的颜色/位姿带进来。
@@ -2325,13 +2347,174 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
         if (pr.z < old_z) old_z = pr.z;
       }
 
+      profile_mark("history_and_projection", valid_projection_points);
+
       // 只在同一像素内比较深度。不要用邻域最小深度：地面在掠射角下，
       // 相邻像素的真实深度差可能超过遮挡阈值，会把正常地面成片误杀。
       cv::Mat zmin = zbuf;
 
+      const float depth_invalid = std::numeric_limits<float>::max();
+      auto depth_at = [&](int x, int y) -> float {
+        if (x < 0 || x >= img_w || y < 0 || y >= img_h) return depth_invalid;
+        return zmin.at<float>(y, x);
+      };
+      // 只接受相邻像素上的近/远深度突变，且当前点必须位于远侧。
+      // 这样不会把连续的地面深度梯度当成遮挡，也不会误拒近侧边缘点。
+      auto has_depth_edge_occluder = [&](int iu, int iv, float z) -> bool {
+        if (!occlusion_edge_test) return false;
+        const int r = occlusion_edge_radius;
+        const auto edge_jump = [](float zn) {
+          return std::max(0.35f, 0.15f * zn);
+        };
+        const float far_match = std::max(0.30f, 0.15f * z);
+        for (int y = std::max(1, iv - r); y <= std::min(img_h - 2, iv + r); ++y)
+        {
+          for (int x = std::max(1, iu - r); x < std::min(img_w - 1, iu + r); ++x)
+          {
+            const float z0 = depth_at(x, y);
+            const float z1 = depth_at(x + 1, y);
+            if (z0 >= depth_invalid * 0.5f || z1 >= depth_invalid * 0.5f) continue;
+            const float zn = std::min(z0, z1);
+            const float zf = std::max(z0, z1);
+            if (zf - zn < edge_jump(zn)) continue;
+            if (z > zf + far_match || z < zf - far_match) continue;
+            if (z > zn + edge_jump(zn)) return true;
+          }
+        }
+        for (int x = std::max(1, iu - r); x <= std::min(img_w - 2, iu + r); ++x)
+        {
+          for (int y = std::max(1, iv - r); y < std::min(img_h - 1, iv + r); ++y)
+          {
+            const float z0 = depth_at(x, y);
+            const float z1 = depth_at(x, y + 1);
+            if (z0 >= depth_invalid * 0.5f || z1 >= depth_invalid * 0.5f) continue;
+            const float zn = std::min(z0, z1);
+            const float zf = std::max(z0, z1);
+            if (zf - zn < edge_jump(zn)) continue;
+            if (z > zf + far_match || z < zf - far_match) continue;
+            if (z > zn + edge_jump(zn)) return true;
+          }
+        }
+        return false;
+      };
+
+      // 可选：保存实际送进取色阶段的图像和投影，供离线检查（默认关闭）。
+      const char *overlay_dir_env = std::getenv("LIVO_OVERLAY_DIR");
+      bool overlay_active = overlay_dir_env != nullptr && overlay_dir_env[0] != '\0' && !img_rgb.empty();
+      cv::Mat color_overlay;
+      if (overlay_active)
+      {
+        static double last_overlay_image_time = -1.0;
+        if (std::abs(selected_image_time - last_overlay_image_time) < 1e-5)
+          overlay_active = false;  // 同一图像的 LIO/VIO 分段只保存一次。
+        else
+        {
+          last_overlay_image_time = selected_image_time;
+          color_overlay = img_rgb.clone();
+          // 先绘制全部有效几何投影，再执行 RGB 取色/遮挡判定。
+          // 颜色仅表示相机系深度，不表示最终是否成功染色。
+          for (const Projection &pr : projections)
+          {
+            if (!pr.valid) continue;
+            uint8_t dr, dg, db;
+            const float t = (pr.z - depth_color_min) /
+                            std::max(1e-3, depth_color_max - depth_color_min);
+            diagnosticColor(t, dr, dg, db);
+            cv::circle(color_overlay, cv::Point(cvRound(pr.u), cvRound(pr.v)),
+                       1, cv::Scalar(db, dg, dr), -1);
+          }
+        }
+      }
+
+      profile_mark("overlay");
+      if (occlusion_color_test && occlusion_surface_test)
+      {
+        cv::Subdiv2D subdiv(cv::Rect(0, 0, img_w, img_h));
+        std::unordered_map<int, float> surface_z;
+        for (int y = 0; y < img_h; ++y)
+        {
+          for (int x = 0; x < img_w; ++x)
+          {
+            const float z = zmin.at<float>(y, x);
+            if (!std::isfinite(z) || z <= 0.1f || z >= depth_invalid * 0.5f || z > 8.0f) continue;
+            subdiv.insert(cv::Point2f(static_cast<float>(x), static_cast<float>(y)));
+            surface_z[y * img_w + x] = z;
+          }
+        }
+        std::vector<cv::Vec6f> triangle_list;
+        subdiv.getTriangleList(triangle_list);
+        profile_mark("subdiv", surface_z.size());
+        const float max_edge_sqr = static_cast<float>(
+            occlusion_surface_max_edge_px * occlusion_surface_max_edge_px);
+        for (const cv::Vec6f &t : triangle_list)
+        {
+          cv::Point2f p[3] = {cv::Point2f(t[0], t[1]), cv::Point2f(t[2], t[3]),
+                              cv::Point2f(t[4], t[5])};
+          float z[3];
+          bool good = true;
+          float min_z = depth_invalid;
+          for (int k = 0; k < 3; ++k)
+          {
+            const int x = cvRound(p[k].x), y = cvRound(p[k].y);
+            const auto it = surface_z.find(y * img_w + x);
+            if (x < 0 || x >= img_w || y < 0 || y >= img_h || it == surface_z.end())
+            {
+              good = false;
+              break;
+            }
+            z[k] = it->second;
+            min_z = std::min(min_z, z[k]);
+          }
+          if (!good) continue;
+          float max_edge = 0.0f;
+          for (int a = 0; a < 3; ++a)
+            for (int b = a + 1; b < 3; ++b)
+              max_edge = std::max(max_edge, static_cast<float>((p[a] - p[b]).dot(p[a] - p[b])));
+          if (max_edge > max_edge_sqr) continue;
+          const float depth_span = *std::max_element(z, z + 3) - min_z;
+          if (depth_span > std::max(0.35f, 0.12f * min_z)) continue;
+          const int xmin = std::max(0, static_cast<int>(std::floor(std::min({p[0].x, p[1].x, p[2].x}))));
+          const int xmax = std::min(img_w - 1, static_cast<int>(std::ceil(std::max({p[0].x, p[1].x, p[2].x}))));
+          const int ymin = std::max(0, static_cast<int>(std::floor(std::min({p[0].y, p[1].y, p[2].y}))));
+          const int ymax = std::min(img_h - 1, static_cast<int>(std::ceil(std::max({p[0].y, p[1].y, p[2].y}))));
+          const cv::Point2f e0 = p[1] - p[0], e1 = p[2] - p[0];
+          const float den = e0.x * e1.y - e0.y * e1.x;
+          if (std::abs(den) < 1e-5f) continue;
+          for (int yy = ymin; yy <= ymax; ++yy)
+          {
+            for (int xx = xmin; xx <= xmax; ++xx)
+            {
+              const cv::Point2f q(static_cast<float>(xx), static_cast<float>(yy));
+              const cv::Point2f e2 = q - p[0];
+              const float w1 = (e2.x * e1.y - e2.y * e1.x) / den;
+              const float w2 = (e0.x * e2.y - e0.y * e2.x) / den;
+              const float w0 = 1.0f - w1 - w2;
+              if (w0 < -1e-4f || w1 < -1e-4f || w2 < -1e-4f) continue;
+              const float inv_z = w0 / z[0] + w1 / z[1] + w2 / z[2];
+              if (inv_z > 0.0f) surface_depth.at<float>(yy, xx) = 1.0f / inv_z;
+            }
+          }
+        }
+        profile_mark("rasterize", triangle_list.size());
+      }
+
+      auto interpolate_surface_depth = [&](int u, int v, float &surface_z_out) -> bool {
+        if (u < 0 || u >= img_w || v < 0 || v >= img_h) return false;
+        const float z = surface_depth.at<float>(v, u);
+        if (!std::isfinite(z) || z >= depth_invalid * 0.5f) return false;
+        surface_z_out = z;
+        return true;
+      };
+
+      profile_mark("before_sample", size);
       // 第二遍：图像取色。遮挡/弱回波只失去颜色，点本身全部保留。
       for (size_t i = 0; i < size; i++)
       {
+        if (color_profile && i > 0 && i % 1000 == 0)
+        {
+          fprintf(stderr, "[ColorProfile] t=%.6f stage=sample_progress count=%zu/%zu\n",
+                  LidarMeasures.last_lio_update_time, i, size);
+        }
         PointTypeRGB pointRGB;
         pointRGB.x = pcl_wait_pub->points[i].x;
         pointRGB.y = pcl_wait_pub->points[i].y;
@@ -2364,15 +2547,30 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
           else if (!weak_return && !excessive_return && !img_rgb.empty())
           {
             bool occluded = false;
+            bool edge_occluded = false;
+            int iu = std::max(0, std::min(img_w - 1, static_cast<int>(pr.u)));
+            int iv = std::max(0, std::min(img_h - 1, static_cast<int>(pr.v)));
             if (occlusion_color_test)
             {
-              const int iu = std::max(0, std::min(img_w - 1, static_cast<int>(pr.u)));
-              const int iv = std::max(0, std::min(img_h - 1, static_cast<int>(pr.v)));
               const float zref = zmin.at<float>(iv, iu);
               const float threshold = zref + occlusion_depth_bias +
                                        occlusion_rel_depth_bias * zref;
               if (zref < std::numeric_limits<float>::max() * 0.5f && pr.z > threshold)
                 occluded = true;
+              if (!occluded && has_depth_edge_occluder(iu, iv, pr.z))
+              {
+                occluded = true;
+                edge_occluded = true;
+                ++edge_occluded_points;
+              }
+              float surface_z_value = 0.0f;
+              if (!occluded &&
+                  interpolate_surface_depth(iu, iv, surface_z_value) &&
+                  pr.z > surface_z_value + std::max(0.5f, 0.15f * surface_z_value))
+              {
+                occluded = true;
+                ++surface_occluded_points;
+              }
             }
 
             if (occluded)
@@ -2407,6 +2605,19 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
           if (save_color_intensity) color_intensity_save_.push_back(intensity);
         }
       }
+      if (overlay_active)
+      {
+        static int overlay_index = 0;
+        cv::putText(color_overlay, "depth colour (camera z): blue=1m red=12m; all valid projections",
+                    cv::Point(8, 18), cv::FONT_HERSHEY_SIMPLEX, 0.42, cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "frame %04d  t=%.3f", overlay_index, selected_image_time);
+        cv::putText(color_overlay, buf, cv::Point(8, 36), cv::FONT_HERSHEY_SIMPLEX,
+                    0.42, cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
+        char name[512];
+        std::snprintf(name, sizeof(name), "%s/overlay_%04d.png", overlay_dir_env, overlay_index++);
+        cv::imwrite(name, color_overlay);
+      }
       const double signed_image_lag = selected_image_time > 0.0
           ? LidarMeasures.last_lio_update_time - selected_image_time : -1.0;
       // #region debug-point C:color-projection-pose
@@ -2436,13 +2647,15 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
                     color_pose_interp_fallback_total_, color_future_image_total_);
       }
       RCLCPP_INFO_THROTTLE(this->node->get_logger(), *this->node->get_clock(), 5000,
-                           "[Color] mode=%s I=[%.1f,%.1f) occ=%d age=%.3f lag=%+.3f interp=%d queued=%zu visible=%zu colored=%zu weak=%zu high=%zu occluded=%zu published=%zu saved=%zu",
+                           "[Color] mode=%s I=[%.1f,%.1f) occ=%d edge=%d surf=%d age=%.3f lag=%+.3f interp=%d queued=%zu visible=%zu colored=%zu weak=%zu high=%zu occluded=%zu edge_reject=%zu surf_reject=%zu published=%zu saved=%zu",
                            color_mode.c_str(), min_color_intensity,
                            max_color_intensity > 0.0 ? max_color_intensity : 256.0,
-                           occlusion_color_test ? 1 : 0,
+                           occlusion_color_test ? 1 : 0, occlusion_edge_test ? 1 : 0,
+                           occlusion_surface_test ? 1 : 0,
                            image_age, signed_image_lag, pose_interpolated ? 1 : 0,
                            size, valid_projection_points, colored_points, low_intensity_points,
-                           high_intensity_points, occluded_points,
+                           high_intensity_points, occluded_points, edge_occluded_points,
+                           surface_occluded_points,
                            laserCloudWorldRGB->size(), laserCloudWorldRGBSave->size());
     }
   }
@@ -2473,6 +2686,7 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
   std::stringstream ss_time;
   ss_time << std::fixed << std::setprecision(6) << update_time;
 
+  profile_mark("sample_done", laserCloudWorldRGBSave->size());
   if (pcd_save_en)
   {
     static int scan_wait_num = 0;
@@ -2588,6 +2802,7 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
     pcl_w_wait_pub_settled_ = true;
   }
   if(LidarMeasures.lio_vio_flg == VIO || projection_run) PointCloudXYZI().swap(*pcl_w_wait_pub);
+  profile_mark("function_exit");
 }
 
 void LIVMapper::publish_visual_sub_map(const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr &pubSubVisualMap)

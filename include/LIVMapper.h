@@ -185,6 +185,12 @@ public:
   bool occlusion_color_test = true;
   double occlusion_depth_bias = 0.12;
   double occlusion_rel_depth_bias = 0.02;
+  // 在当前像素两侧寻找“近-远”深度断裂，仅拒绝贴近远侧表面的点。
+  // 不用邻域最小深度，避免掠射地面被成片误杀。
+  bool occlusion_edge_test = true;
+  int occlusion_edge_radius = 2;
+  bool occlusion_surface_test = true;
+  double occlusion_surface_max_edge_px = 14.0;
   // Reuse the nearest already-processed image for the adjacent LIO segment,
   // but always project that segment with its own LIO-end pose.
   double color_image_max_age = 0.15;

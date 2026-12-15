@@ -1899,22 +1899,40 @@ void VIOManager::plotTrackedPoints()
 
 V3F VIOManager::getInterpolatedPixel(cv::Mat img, V2D pc)
 {
-  const float u_ref = pc[0];
-  const float v_ref = pc[1];
-  const int u_ref_i = floorf(pc[0]);
-  const int v_ref_i = floorf(pc[1]);
-  const float subpix_u_ref = (u_ref - u_ref_i);
-  const float subpix_v_ref = (v_ref - v_ref_i);
+  if (img.empty() || img.type() != CV_8UC3 || !pc.allFinite()) return V3F(0.0f, 0.0f, 0.0f);
+
+  const float u_ref = static_cast<float>(pc[0]);
+  const float v_ref = static_cast<float>(pc[1]);
+  if (u_ref < 0.0f || v_ref < 0.0f ||
+      u_ref > img.cols - 1 || v_ref > img.rows - 1)
+    return V3F(0.0f, 0.0f, 0.0f);
+
+  int u_ref_i = floorf(u_ref);
+  int v_ref_i = floorf(v_ref);
+  // Last row/column has no neighbouring texel for bilinear interpolation.
+  if (u_ref_i >= img.cols - 1 || v_ref_i >= img.rows - 1)
+  {
+    const cv::Vec3b &bgr = img.at<cv::Vec3b>(std::min(v_ref_i, img.rows - 1),
+                                             std::min(u_ref_i, img.cols - 1));
+    return V3F(bgr[0], bgr[1], bgr[2]);
+  }
+
+  const float subpix_u_ref = u_ref - u_ref_i;
+  const float subpix_v_ref = v_ref - v_ref_i;
   const float w_ref_tl = (1.0 - subpix_u_ref) * (1.0 - subpix_v_ref);
   const float w_ref_tr = subpix_u_ref * (1.0 - subpix_v_ref);
   const float w_ref_bl = (1.0 - subpix_u_ref) * subpix_v_ref;
   const float w_ref_br = subpix_u_ref * subpix_v_ref;
-  uint8_t *img_ptr = (uint8_t *)img.data + ((v_ref_i)*width + (u_ref_i)) * 3;
-  float B = w_ref_tl * img_ptr[0] + w_ref_tr * img_ptr[0 + 3] + w_ref_bl * img_ptr[width * 3] + w_ref_br * img_ptr[width * 3 + 0 + 3];
-  float G = w_ref_tl * img_ptr[1] + w_ref_tr * img_ptr[1 + 3] + w_ref_bl * img_ptr[1 + width * 3] + w_ref_br * img_ptr[width * 3 + 1 + 3];
-  float R = w_ref_tl * img_ptr[2] + w_ref_tr * img_ptr[2 + 3] + w_ref_bl * img_ptr[2 + width * 3] + w_ref_br * img_ptr[width * 3 + 2 + 3];
-  V3F pixel(B, G, R);
-  return pixel;
+  const uint8_t *row0 = img.ptr<uint8_t>(v_ref_i);
+  const uint8_t *row1 = img.ptr<uint8_t>(v_ref_i + 1);
+  const uint8_t *p00 = row0 + 3 * u_ref_i;
+  const uint8_t *p01 = p00 + 3;
+  const uint8_t *p10 = row1 + 3 * u_ref_i;
+  const uint8_t *p11 = p10 + 3;
+  float B = w_ref_tl * p00[0] + w_ref_tr * p01[0] + w_ref_bl * p10[0] + w_ref_br * p11[0];
+  float G = w_ref_tl * p00[1] + w_ref_tr * p01[1] + w_ref_bl * p10[1] + w_ref_br * p11[1];
+  float R = w_ref_tl * p00[2] + w_ref_tr * p01[2] + w_ref_bl * p10[2] + w_ref_br * p11[2];
+  return V3F(B, G, R);
 }
 
 void VIOManager::dumpDataForColmap()
