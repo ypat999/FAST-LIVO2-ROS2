@@ -69,6 +69,9 @@ struct MeasureGroup
   // Actual camera-frame timestamp of img. vio_time is also used as a LIO
   // segment boundary, so it is not always identical to the image timestamp.
   double img_time;
+  // Raw image header stamp before img_time_scale/img_time_offset. Used as an
+  // exact key by the offline recolour stage; -1 for manually generated groups.
+  double img_raw_time;
   double lio_time;
   deque<sensor_msgs::msg::Imu::ConstSharedPtr> imu;
   cv::Mat img;
@@ -76,6 +79,7 @@ struct MeasureGroup
   {
     vio_time = 0.0;
     img_time = -1.0;
+    img_raw_time = -1.0;
     lio_time = 0.0;
   };
 };

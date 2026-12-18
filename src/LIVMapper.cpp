@@ -13,6 +13,7 @@ which is included as part of this source code package.
 #include "LIVMapper.h"
 #include <vikit/camera_loader.h>
 #include <opencv2/imgproc.hpp>
+#include <filesystem>
 
 using namespace Sophus;
 
@@ -25,6 +26,20 @@ namespace {
 // alpha to 255 after splitting by this explicit status.
 constexpr uint8_t kColorSampledAlpha = 255;
 constexpr uint8_t kUncoloredAlpha = 254;
+
+int64_t globalVoxelKey(int ix, int iy, int iz)
+{
+  // 21 signed bits per axis, biased into unsigned bits. Reject rather than
+  // silently collide for maps beyond +/- (2^20 * voxel_size).
+  constexpr int kMin = -(1 << 20);
+  constexpr int kMax = (1 << 20) - 1;
+  if (ix < kMin || ix > kMax || iy < kMin || iy > kMax || iz < kMin || iz > kMax)
+    throw std::runtime_error("global colour voxel coordinate exceeds 21-bit key range");
+  const uint64_t x = static_cast<uint64_t>(ix - kMin) & 0x1fffffULL;
+  const uint64_t y = static_cast<uint64_t>(iy - kMin) & 0x1fffffULL;
+  const uint64_t z = static_cast<uint64_t>(iz - kMin) & 0x1fffffULL;
+  return static_cast<int64_t>((x << 42) | (y << 21) | z);
+}
 
 // #region debug-point A:pose-evidence
 bool poseDiagEnabled()
@@ -198,6 +213,25 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
   this->node->declare_parameter<double>("publish.depth_history_window", 0.30);
   this->node->declare_parameter<bool>("publish.pub_effect_point_en", false);
   this->node->declare_parameter<bool>("publish.dense_map_en", false);
+  this->node->declare_parameter<std::string>("offline.mode", "online");
+  this->node->declare_parameter<std::string>("offline.map_dir", "");
+  this->node->declare_parameter<std::string>("offline.play_done_file", "");
+  this->node->declare_parameter<bool>("offline.global_occlusion", true);
+  this->node->declare_parameter<bool>("offline.only_inferred_raw", false);
+  this->node->declare_parameter<std::string>("offline.recolor_mode", "tasks");
+  this->node->declare_parameter<double>("offline.global_max_distance", 8.0);
+  this->node->declare_parameter<double>("offline.global_color_radius", 12.0);
+  this->node->declare_parameter<double>("offline.global_voxel_size", 0.05);
+  this->node->declare_parameter<double>("offline.mean_voxel_size", 0.005);
+  this->node->declare_parameter<bool>("offline.global_keep_uncolored", true);
+  this->node->declare_parameter<bool>("offline.global_dedup_images", true);
+  this->node->declare_parameter<bool>("offline.global_export_raw", true);
+  this->node->declare_parameter<std::string>("offline.global_fusion", "both");
+  this->node->declare_parameter<std::string>("offline.cell_color_stat", "mean");
+  this->node->declare_parameter<bool>("publish.photometric_compensation", false);
+  this->node->declare_parameter<double>("publish.photometric_min_gain", 0.5);
+  this->node->declare_parameter<double>("publish.photometric_max_gain", 2.0);
+  this->node->declare_parameter<double>("publish.photometric_reference_inv_expo", 0.0);
 
   // get parameter
   this->node->get_parameter("common.lid_topic", lid_topic);
@@ -305,6 +339,54 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
   this->node->get_parameter("publish.depth_history_window", depth_history_window);
   this->node->get_parameter("publish.pub_effect_point_en", pub_effect_point_en);
   this->node->get_parameter("publish.dense_map_en", dense_map_en);
+  this->node->get_parameter("offline.mode", offline_mode);
+  this->node->get_parameter("offline.map_dir", offline_map_dir);
+  this->node->get_parameter("offline.play_done_file", offline_play_done_file);
+  this->node->get_parameter("offline.global_occlusion", offline_global_occlusion);
+  this->node->get_parameter("offline.only_inferred_raw", offline_only_inferred_raw);
+  this->node->get_parameter("offline.recolor_mode", offline_recolor_mode);
+  this->node->get_parameter("offline.global_max_distance", offline_global_max_distance);
+  this->node->get_parameter("offline.global_color_radius", offline_global_color_radius);
+  this->node->get_parameter("offline.global_voxel_size", offline_global_voxel_size);
+  this->node->get_parameter("offline.mean_voxel_size", offline_mean_voxel_size);
+  this->node->get_parameter("offline.global_keep_uncolored", offline_global_keep_uncolored);
+  this->node->get_parameter("offline.global_dedup_images", offline_global_dedup_images);
+  this->node->get_parameter("offline.global_export_raw", offline_global_export_raw);
+  this->node->get_parameter("offline.global_fusion", offline_global_fusion);
+  this->node->get_parameter("offline.cell_color_stat", offline_cell_color_stat);
+  this->node->get_parameter("publish.photometric_compensation", photometric_compensation);
+  this->node->get_parameter("publish.photometric_min_gain", photometric_min_gain);
+  this->node->get_parameter("publish.photometric_max_gain", photometric_max_gain);
+  this->node->get_parameter("publish.photometric_reference_inv_expo", photometric_reference_inv_expo);
+  if (photometric_max_gain < photometric_min_gain) std::swap(photometric_min_gain, photometric_max_gain);
+  if (offline_mode == "recolor")
+  {
+    img_en = 1;
+    pcd_save_en = true;
+    pcd_save_interval = -1;
+    offline_source_map_dir_ = offline_map_dir;
+    offline_map_dir.clear();
+  }
+  if (offline_mode != "online" && offline_mode != "livo_map" &&
+      offline_mode != "recolor")
+    throw std::runtime_error("unknown offline.mode: " + offline_mode);
+  if (offline_mode == "recolor" && offline_source_map_dir_.empty())
+    throw std::runtime_error("offline.map_dir is required for offline.mode=recolor");
+  if (offline_mode == "recolor" && offline_recolor_mode != "tasks" &&
+      offline_recolor_mode != "global" && offline_recolor_mode != "self")
+    throw std::runtime_error("offline.recolor_mode must be tasks, global or self");
+  if (offline_global_voxel_size < 0.01 || offline_global_voxel_size > 1.0)
+    throw std::runtime_error("offline.global_voxel_size must be in [0.01, 1.0] m");
+  if (offline_mean_voxel_size < 0.002 || offline_mean_voxel_size > offline_global_voxel_size)
+    throw std::runtime_error("offline.mean_voxel_size must be in [0.002, global_voxel_size] m");
+  if (offline_global_color_radius < 1.0)
+    throw std::runtime_error("offline.global_color_radius must be >= 1.0 m");
+  if (offline_global_fusion != "both" && offline_global_fusion != "best" &&
+      offline_global_fusion != "mean")
+    throw std::runtime_error("offline.global_fusion must be both, best or mean");
+  if (offline_cell_color_stat != "mean" && offline_cell_color_stat != "median" &&
+      offline_cell_color_stat != "hybrid")
+    throw std::runtime_error("offline.cell_color_stat must be mean, median or hybrid");
 }
 
 void LIVMapper::initializeComponents(rclcpp::Node::SharedPtr &node) 
@@ -398,12 +480,28 @@ void LIVMapper::initializeFiles()
   if(img_save_en) fout_visual_pos.open(std::string(ROOT_DIR) + "Log/image/image_poses.txt", std::ios::out);
   fout_pre.open(DEBUG_FILE_DIR("mat_pre.txt"), std::ios::out);
   fout_out.open(DEBUG_FILE_DIR("mat_out.txt"), std::ios::out);
+  if (offline_mode == "livo_map" || offline_mode == "full")
+  {
+    std::error_code ec;
+    std::filesystem::create_directories(std::string(ROOT_DIR) + "Log/offline", ec);
+    color_map_writer_ = std::make_unique<fl2_offline::ColorMapWriter>();
+    std::string error;
+    const std::string path = std::string(ROOT_DIR) + "Log/offline/color_tasks.bin";
+    if (!color_map_writer_->open(path, error))
+      throw std::runtime_error(error);
+    vio_pose_log_.open(std::string(ROOT_DIR) + "Log/offline/vio_frames.txt", std::ios::out);
+    vio_pose_log_ << "# image_raw_time image_time seg_time inv_expo source px py pz qx qy qz qw Rcw(row-major 9)\n";
+  }
 }
 
 void LIVMapper::initializeSubscribersAndPublishers(rclcpp::Node::SharedPtr &node, image_transport::ImageTransport &it_)
 {
   image_transport::ImageTransport it(this->node);
-  if (p_pre->lidar_type == AVIA || p_pre->lidar_type == MID360) {
+  if (offline_mode == "recolor")
+  {
+    RCLCPP_INFO(this->node->get_logger(), "[Offline] recolour subscribes only to images; LIO/IMU callbacks disabled");
+  }
+  else if (p_pre->lidar_type == AVIA || p_pre->lidar_type == MID360) {
 #if defined(USE_LIVOX_ROS_DRIVER2) && defined(USE_LIVOX_INTERFACES)
     // Both livox msg packages available — use livox_msg_type param to select
     // Options: "livox_ros_driver2" (default), "livox_interfaces" (legacy driver)
@@ -424,7 +522,8 @@ void LIVMapper::initializeSubscribersAndPublishers(rclcpp::Node::SharedPtr &node
   } else {
     sub_pcl = this->node->create_subscription<sensor_msgs::msg::PointCloud2>(lid_topic, 200000, std::bind(&LIVMapper::standard_pcl_cbk, this, std::placeholders::_1));
   }
-  sub_imu = this->node->create_subscription<sensor_msgs::msg::Imu>(imu_topic, 200000, std::bind(&LIVMapper::imu_cbk, this, std::placeholders::_1));
+  if (offline_mode != "recolor")
+    sub_imu = this->node->create_subscription<sensor_msgs::msg::Imu>(imu_topic, 200000, std::bind(&LIVMapper::imu_cbk, this, std::placeholders::_1));
   sub_img = this->node->create_subscription<sensor_msgs::msg::Image>(img_topic, 200000, std::bind(&LIVMapper::img_cbk, this, std::placeholders::_1));
   
   pubLaserCloudFullRes = this->node->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered", 100);
@@ -446,7 +545,8 @@ void LIVMapper::initializeSubscribersAndPublishers(rclcpp::Node::SharedPtr &node
   mavros_pose_publisher = this->node->create_publisher<geometry_msgs::msg::PoseStamped>("/mavros/vision_pose/pose", 10);
   pubImage = it.advertise("/rgb_img", 1);
   pubImuPropOdom = this->node->create_publisher<nav_msgs::msg::Odometry>("/LIVO2/imu_propagate", 10000);
-  imu_prop_timer = this->node->create_wall_timer(0.004s, std::bind(&LIVMapper::imu_prop_callback, this));
+  if (offline_mode != "recolor")
+    imu_prop_timer = this->node->create_wall_timer(0.004s, std::bind(&LIVMapper::imu_prop_callback, this));
   voxelmap_manager->voxel_map_pub_= this->node->create_publisher<visualization_msgs::msg::MarkerArray>("/planes", 10000);
 }
 
@@ -702,11 +802,11 @@ void LIVMapper::handleVIO()
     odom_vio_lidar.pose.pose.orientation.y = q_wl.y();
     odom_vio_lidar.pose.pose.orientation.z = q_wl.z();
     odom_vio_lidar.pose.pose.orientation.w = q_wl.w();
-    pubOdomVioLidar->publish(odom_vio_lidar);
+    if (offline_mode == "online" && rclcpp::ok()) pubOdomVioLidar->publish(odom_vio_lidar);
   }
 
   publish_frame_world(pubLaserCloudFullRes, vio_manager);
-  publish_img_rgb(pubImage, vio_manager);
+  if (offline_mode == "online" && rclcpp::ok()) publish_img_rgb(pubImage, vio_manager);
 
   euler_cur = RotMtoEuler(_state.rot_end);
   fout_out << std::setw(20) << LidarMeasures.last_lio_update_time - _first_lidar_time << " " << euler_cur.transpose() * 57.3 << " "
@@ -812,7 +912,7 @@ void LIVMapper::handleLIO()
   
   euler_cur = RotMtoEuler(_state.rot_end);
   geoQuat = tf::createQuaternionMsgFromRollPitchYaw(euler_cur(0), euler_cur(1), euler_cur(2));
-  publish_odometry(pubOdomAftMapped);
+  if (offline_mode == "online" && rclcpp::ok()) publish_odometry(pubOdomAftMapped);
 
   double t3 = omp_get_wtime();
 
@@ -877,7 +977,7 @@ void LIVMapper::handleLIO()
     pcl::toROSMsg(*feats_undistort, body_msg);
     body_msg.header.stamp = sec2Stamp(LidarMeasures.last_lio_update_time);
     body_msg.header.frame_id = "body";
-    pubLaserCloudBody->publish(body_msg);
+    if (offline_mode == "online" && rclcpp::ok()) pubLaserCloudBody->publish(body_msg);
 
     nav_msgs::msg::Odometry odom_lidar;
     odom_lidar.header.frame_id = "camera_init";
@@ -893,13 +993,16 @@ void LIVMapper::handleLIO()
     odom_lidar.pose.pose.orientation.y = q_wl.y();
     odom_lidar.pose.pose.orientation.z = q_wl.z();
     odom_lidar.pose.pose.orientation.w = q_wl.w();
-    pubOdomAftMappedLidar->publish(odom_lidar);
+    if (offline_mode == "online" && rclcpp::ok()) pubOdomAftMappedLidar->publish(odom_lidar);
   }
 
-  if (pub_effect_point_en) publish_effect_world(pubLaserCloudEffect, voxelmap_manager->ptpl_list_);
-  if (voxelmap_manager->config_setting_.is_pub_plane_map_) voxelmap_manager->pubVoxelMap();
-  publish_path(pubPath);
-  publish_mavros(mavros_pose_publisher);
+  if (offline_mode == "online" && rclcpp::ok())
+  {
+    if (pub_effect_point_en) publish_effect_world(pubLaserCloudEffect, voxelmap_manager->ptpl_list_);
+    if (voxelmap_manager->config_setting_.is_pub_plane_map_) voxelmap_manager->pubVoxelMap();
+    publish_path(pubPath);
+    publish_mavros(mavros_pose_publisher);
+  }
 
   frame_num++;
   aver_time_consu = aver_time_consu * (frame_num - 1) / frame_num + (t4 - t0) / frame_num;
@@ -957,7 +1060,10 @@ void LIVMapper::savePCD()
         voxel_filter.filter(*downsampled_cloud);
       }
 
-      pcd_writer.writeBinary(raw_points_dir, *pcl_wait_save); // Save the raw point cloud data
+      const int pcd_rc = pcd_writer.writeBinary(raw_points_dir, *pcl_wait_save);
+      if (offline_mode != "online" && pcd_rc != 0)
+        throw std::runtime_error("failed writing PCD: " + raw_points_dir +
+                                 " (pcl rc=" + std::to_string(pcd_rc) + ")");
       std::cout << GREEN << "Raw point cloud data saved to: " << raw_points_dir 
                 << " with point count: " << pcl_wait_save->points.size() << RESET << std::endl;
 
@@ -966,8 +1072,11 @@ void LIVMapper::savePCD()
         const std::string intensity_dir = std::string(ROOT_DIR) + "Log/pcd/all_raw_points.intensity.bin";
         if (color_intensity_save_.size() != pcl_wait_save->points.size())
         {
-          std::cerr << "Color intensity sidecar size mismatch: intensity="
-                    << color_intensity_save_.size() << " rgb=" << pcl_wait_save->points.size() << std::endl;
+          const std::string message = "Color intensity sidecar size mismatch: intensity=" +
+              std::to_string(color_intensity_save_.size()) +
+              " rgb=" + std::to_string(pcl_wait_save->points.size());
+          if (offline_mode != "online") throw std::runtime_error(message);
+          std::cerr << message << std::endl;
         }
         else
         {
@@ -977,6 +1086,8 @@ void LIVMapper::savePCD()
           intensity_file.write(reinterpret_cast<const char *>(color_intensity_save_.data()),
                                static_cast<std::streamsize>(count * sizeof(float)));
           intensity_file.close();
+          if (offline_mode != "online" && !intensity_file)
+            throw std::runtime_error("failed writing color intensity sidecar: " + intensity_dir);
           std::cout << GREEN << "Raw color intensity sidecar saved to: " << intensity_dir
                     << " with point count: " << count << RESET << std::endl;
         }
@@ -984,7 +1095,10 @@ void LIVMapper::savePCD()
 
       if (downsample_pcd)
       {
-        pcd_writer.writeBinary(downsampled_points_dir, *downsampled_cloud);
+        const int downsample_rc = pcd_writer.writeBinary(downsampled_points_dir, *downsampled_cloud);
+        if (offline_mode != "online" && downsample_rc != 0)
+          throw std::runtime_error("failed writing downsampled PCD: " + downsampled_points_dir +
+                                   " (pcl rc=" + std::to_string(downsample_rc) + ")");
         std::cout << GREEN << "Downsampled point cloud data saved to: " << downsampled_points_dir
                   << " with point count after filtering: " << downsampled_cloud->points.size() << RESET << std::endl;
       }
@@ -1013,15 +1127,23 @@ void LIVMapper::savePCD()
     }
     else
     {      
-      pcd_writer.writeBinary(raw_points_dir, *pcl_wait_save_intensity);
+      const int intensity_pcd_rc = pcd_writer.writeBinary(raw_points_dir, *pcl_wait_save_intensity);
+      if (offline_mode != "online" && intensity_pcd_rc != 0)
+        throw std::runtime_error("failed writing intensity PCD: " + raw_points_dir +
+                                 " (pcl rc=" + std::to_string(intensity_pcd_rc) + ")");
       std::cout << GREEN << "Raw point cloud data saved to: " << raw_points_dir 
                 << " with point count: " << pcl_wait_save_intensity->points.size() << RESET << std::endl;
     }
   }
 }
 
-void LIVMapper::run(rclcpp::Node::SharedPtr &node) 
+int LIVMapper::run(rclcpp::Node::SharedPtr &node)
 {
+  if (offline_mode == "recolor")
+  {
+    runOfflineRecolor();
+    return 0;
+  }
   rclcpp::Rate rate(5000);
   while (rclcpp::ok()) 
   {
@@ -1105,6 +1227,7 @@ void LIVMapper::run(rclcpp::Node::SharedPtr &node)
   // Flush the last LIO segment if playback ends before its matching VIO frame.
   // Uncolored points are appended only when keep_uncolored_points is enabled;
   // otherwise the saved map must contain successfully colored points only.
+  if (color_map_writer_ && !pcl_wait_pub->empty()) recordColorTask(-1.0, -1.0);
   if (pcd_save_en && img_en && pcd_save_interval < 0 && !pcl_wait_pub->empty())
   {
     if (keep_uncolored_points)
@@ -1128,6 +1251,1007 @@ void LIVMapper::run(rclcpp::Node::SharedPtr &node)
     pcl_w_wait_pub_settled_ = false;
   }
   savePCD();
+  if (color_map_writer_)
+  {
+    if (!color_map_writer_->close())
+      throw std::runtime_error("failed finalizing color map");
+    std::ofstream manifest(std::string(ROOT_DIR) + "Log/offline/manifest.txt", std::ios::out);
+    manifest << "version 1\nstage livo_map\ntasks " << color_map_writer_->taskCount()
+             << "\npoints " << color_map_writer_->pointCount()
+             << "\nimage_width " << vio_manager->cam->width()
+             << "\nimage_height " << vio_manager->cam->height()
+             << "\ncamera_fx " << vio_manager->cam->fx()
+             << "\ncamera_fy " << vio_manager->cam->fy()
+             << "\ncamera_cx " << vio_manager->cam->cx()
+             << "\ncamera_cy " << vio_manager->cam->cy()
+             << "\nimg_time_scale " << img_time_scale
+             << "\nimg_time_offset " << img_time_offset
+             << "\nexposure_time_init " << exposure_time_init
+             << "\ncolor_image_frame_offset " << color_image_frame_offset
+             << "\nRcl";
+    for (double v : cameraextrinR) manifest << ' ' << v;
+    manifest << "\nPcl";
+    for (double v : cameraextrinT) manifest << ' ' << v;
+    manifest << "\nextR";
+    for (double v : extrinR) manifest << ' ' << v;
+    manifest << "\nextT";
+    for (double v : extrinT) manifest << ' ' << v;
+    manifest << "\ncolor_tasks color_tasks.bin\nvio_frames vio_frames.txt\n"
+             << "dist_coeffs" << (cam_dist_coeffs.empty() ? 0 : cam_dist_coeffs.size());
+    for (double v : cam_dist_coeffs) manifest << ' ' << v;
+    manifest << "\nundistort_en " << (undistort_en ? 1 : 0)
+             << "\nrolling_shutter_enable " << (rolling_shutter_enable ? 1 : 0)
+             << "\nrs_tr_readout " << rs_tr_readout
+             << "\nrs_anchor_factor " << rs_anchor_factor << '\n';
+    vio_pose_log_.close();
+    RCLCPP_INFO(this->node->get_logger(), "[Offline] map saved tasks=%llu points=%llu",
+                static_cast<unsigned long long>(color_map_writer_->taskCount()),
+                static_cast<unsigned long long>(color_map_writer_->pointCount()));
+    color_map_writer_.reset();
+  }
+  return 0;
+}
+
+void LIVMapper::recordColorTask(double raw_image_time, double selected_image_time,
+                                double fallback_image_time, bool pose_interpolated)
+{
+  if (!color_map_writer_ || !pcl_wait_pub) return;
+  fl2_offline::ColorTask task;
+  task.setIdentityPoses();
+  task.id = color_task_id_++;
+  task.image_raw_time = raw_image_time;
+  task.image_time = selected_image_time;
+  task.seg_time = LidarMeasures.last_lio_update_time;
+  task.inv_expo_time = _state.inv_expo_time;
+  task.Rcw = {color_Rcw_(0,0), color_Rcw_(0,1), color_Rcw_(0,2),
+              color_Rcw_(1,0), color_Rcw_(1,1), color_Rcw_(1,2),
+              color_Rcw_(2,0), color_Rcw_(2,1), color_Rcw_(2,2)};
+  task.Pcw = {color_Pcw_.x(), color_Pcw_.y(), color_Pcw_.z()};
+  task.Rwi = {_state.rot_end(0,0), _state.rot_end(0,1), _state.rot_end(0,2),
+              _state.rot_end(1,0), _state.rot_end(1,1), _state.rot_end(1,2),
+              _state.rot_end(2,0), _state.rot_end(2,1), _state.rot_end(2,2)};
+  task.Pwi = {_state.pos_end.x(), _state.pos_end.y(), _state.pos_end.z()};
+  task.source = LidarMeasures.lio_vio_flg == VIO ? 1u : 0u;
+  if (pose_interpolated) task.source = 2u;
+  task.width = vio_manager->cam->width();
+  task.height = vio_manager->cam->height();
+  task.flags = fallback_image_time > 0.0 ? 1u : 0u;
+  task.points.reserve(pcl_wait_pub->size());
+  for (const auto &p : pcl_wait_pub->points)
+    task.points.push_back({p.x, p.y, p.z, p.intensity});
+  std::string error;
+  if (!color_map_writer_->writeTask(task, error))
+    throw std::runtime_error(error);
+  if (vio_pose_log_.is_open())
+  {
+    Eigen::Quaterniond q(_state.rot_end);
+    vio_pose_log_ << std::fixed << std::setprecision(9)
+                  << task.image_raw_time << ' ' << task.image_time << ' ' << task.seg_time << ' '
+                  << task.inv_expo_time << ' ' << task.source << ' '
+                  << task.Pwi[0] << ' ' << task.Pwi[1] << ' ' << task.Pwi[2] << ' '
+                  << q.x() << ' ' << q.y() << ' ' << q.z() << ' ' << q.w();
+    for (double v : task.Rcw) vio_pose_log_ << ' ' << v;
+    vio_pose_log_ << '\n';
+  }
+}
+
+bool LIVMapper::processNextRecolorTask(bool wait_for_image)
+{
+  if (recolor_cursor_ >= loaded_color_tasks_.size()) return false;
+  recolor_task_ = &loaded_color_tasks_[recolor_cursor_];
+  const auto &task = *recolor_task_;
+  recolor_image_.release();
+  if (task.image_raw_time > 0.0 && std::abs(task.image_raw_time - recolor_last_raw_time_) <= 1e-4)
+    recolor_image_ = recolor_last_image_;
+  img_buffer.clear();
+  img_time_buffer.clear();
+  img_raw_time_buffer.clear();
+  if (depth_history_window > 0)
+  {
+    while (!depth_history_.empty() &&
+           task.seg_time - depth_history_.front().time > depth_history_window)
+      depth_history_.pop_front();
+  }
+  LidarMeasures.last_lio_update_time = task.seg_time;
+  LidarMeasures.lio_vio_flg = task.source == 0u ? LIO : VIO;
+  LidarMeasures.measures.clear();
+  MeasureGroup measure;
+  measure.lio_time = task.seg_time;
+  measure.vio_time = task.image_time;
+  measure.img_time = task.image_time;
+  measure.img_raw_time = task.image_raw_time;
+  LidarMeasures.measures.push_back(measure);
+  PointCloudXYZI::Ptr cloud(new PointCloudXYZI());
+  cloud->reserve(task.points.size());
+  for (const auto &p : task.points)
+  {
+    PointType point;
+    point.x = p.x; point.y = p.y; point.z = p.z; point.intensity = p.intensity;
+    cloud->push_back(point);
+  }
+  *pcl_wait_pub = *cloud;
+  *pcl_w_wait_pub = *cloud;
+  pcl_w_wait_pub_queued_ = true;
+  pcl_w_wait_pub_settled_ = false;
+  const double expo = task.inv_expo_time;
+  if (photometric_compensation && std::isfinite(expo) && expo > 1e-6 &&
+      std::isfinite(recolor_median_inv_expo_) && recolor_median_inv_expo_ > 1e-6)
+    // VIO photometric residual uses inv_expo * I. Align the current frame's
+    // normalized intensity to the reference by multiplying by expo/ref.
+    recolor_gain_ = std::clamp(expo / recolor_median_inv_expo_,
+                               photometric_min_gain, photometric_max_gain);
+  else
+    recolor_gain_ = 1.0;
+
+  const bool needs_image = task.image_raw_time > 0.0 || task.image_time > 0.0;
+  const double deadline = this->node->now().seconds() + (wait_for_image ? 120.0 : 0.0);
+  auto next_play_done_check = std::chrono::steady_clock::now();
+  while (rclcpp::ok() && recolor_image_.empty() && needs_image)
+  {
+    rclcpp::spin_some(this->node);
+    if (task.image_raw_time > 0.0)
+    {
+      auto exact = recolor_images_by_raw_.find(task.image_raw_time);
+      if (exact != recolor_images_by_raw_.end()) recolor_image_ = exact->second;
+      else if (task.raw_inferred)
+      {
+        auto next_raw = recolor_images_by_raw_.lower_bound(task.image_raw_time);
+        auto best_raw = recolor_images_by_raw_.end();
+        double best_dt = 0.02;
+        for (auto it = next_raw; it != recolor_images_by_raw_.end() &&
+             it->first <= task.image_raw_time + best_dt; ++it)
+        {
+          const double dt = std::abs(it->first - task.image_raw_time);
+          if (dt <= best_dt) { best_dt = dt; best_raw = it; }
+          break;
+        }
+        if (next_raw != recolor_images_by_raw_.begin())
+        {
+          auto prev_raw = std::prev(next_raw);
+          const double dt = std::abs(prev_raw->first - task.image_raw_time);
+          if (dt <= best_dt) best_raw = prev_raw;
+        }
+        if (best_raw != recolor_images_by_raw_.end()) recolor_image_ = best_raw->second;
+      }
+    }
+    for (auto it = recolor_image_queue_.begin(); recolor_image_.empty() && it != recolor_image_queue_.end(); ++it)
+    {
+      const bool exact_raw = task.image_raw_time > 0.0 &&
+          std::abs(it->raw_time - task.image_raw_time) <= (task.raw_inferred ? 0.02 : 1e-4);
+      const bool corrected = std::abs(it->corrected_time + exposure_time_init +
+          (rolling_shutter_enable ? (0.5 - rs_anchor_factor) * rs_tr_readout : 0.0) -
+          task.image_time) <= 0.02;
+      if (exact_raw || corrected)
+      {
+        recolor_image_ = it->image;
+        recolor_last_image_ = it->image;
+        recolor_last_raw_time_ = it->raw_time;
+        while (recolor_image_queue_.begin() != it) recolor_image_queue_.pop_front();
+        break;
+      }
+    }
+    if (!recolor_image_.empty()) break;
+    if (task.image_raw_time > 0.0)
+    {
+      auto next = recolor_images_by_raw_.lower_bound(task.image_raw_time - 0.05);
+      if (next != recolor_images_by_raw_.end() && next->first > task.image_raw_time + 0.05)
+        break;
+    }
+    if (!offline_play_done_file.empty() &&
+        std::chrono::steady_clock::now() >= next_play_done_check)
+    {
+      std::ifstream done_file(offline_play_done_file);
+      if (done_file.good()) recolor_play_drain_done_ = true;
+      next_play_done_check = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    }
+    if (recolor_play_drain_done_ || !wait_for_image ||
+        this->node->now().seconds() > deadline) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  if (recolor_image_.empty())
+  {
+    // Let the common projection path account for missing imagery; it also
+    // preserves uncolored points when that output mode is enabled.
+    RCLCPP_WARN(this->node->get_logger(),
+                "[Recolor] image unavailable task=%llu raw_t=%.9f corrected_t=%.6f",
+                static_cast<unsigned long long>(task.id), task.image_raw_time, task.image_time);
+    ++recolor_missing_image_count_;
+  }
+  publish_frame_world(pubLaserCloudFullRes, vio_manager);
+  ++recolor_cursor_;
+  recolor_task_ = nullptr;
+  return true;
+}
+
+void LIVMapper::buildGlobalOcclusionIndex()
+{
+  global_map_chunks_.clear();
+  if (!offline_global_occlusion || offline_recolor_mode == "global") return;
+  constexpr double kChunk = 16.0;
+  std::map<std::tuple<int, int, int>, size_t> lookup;
+  size_t total = 0;
+  for (const auto &task : loaded_color_tasks_)
+  {
+    total += task.points.size();
+    for (const auto &p : task.points)
+    {
+      if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+      const std::tuple<int, int, int> key(
+          static_cast<int>(std::floor(p.x / kChunk)),
+          static_cast<int>(std::floor(p.y / kChunk)),
+          static_cast<int>(std::floor(p.z / kChunk)));
+      auto [it, inserted] = lookup.emplace(key, global_map_chunks_.size());
+      if (inserted)
+      {
+        GlobalMapChunk chunk;
+        chunk.ix = std::get<0>(key); chunk.iy = std::get<1>(key); chunk.iz = std::get<2>(key);
+        global_map_chunks_.push_back(std::move(chunk));
+      }
+      global_map_chunks_[it->second].points.push_back(p);
+    }
+  }
+  RCLCPP_INFO(this->node->get_logger(), "[Offline] global occlusion index: %zu chunks, %zu points",
+              global_map_chunks_.size(), total);
+}
+
+void LIVMapper::buildGlobalColorVoxels()
+{
+  global_color_voxels_.clear();
+  global_mean_cells_.clear();
+  global_voxel_chunks_.clear();
+  global_voxel_size_ = offline_global_voxel_size;
+  const bool enable_mean = self_recolor_active_ || offline_global_fusion != "best";
+  if (enable_mean) global_mean_cells_.reserve(21000000);
+  const size_t reserve_hint = std::min<size_t>(3000000, loaded_color_tasks_.size() * 700);
+  global_color_voxels_.reserve(reserve_hint);
+  for (const auto &task : loaded_color_tasks_)
+  {
+    for (const auto &p : task.points)
+    {
+      if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+      const double fx = std::floor(p.x / global_voxel_size_);
+      const double fy = std::floor(p.y / global_voxel_size_);
+      const double fz = std::floor(p.z / global_voxel_size_);
+      constexpr double kMinCoord = -(1 << 20);
+      constexpr double kMaxCoord = (1 << 20) - 1;
+      if (fx < kMinCoord || fx > kMaxCoord || fy < kMinCoord || fy > kMaxCoord ||
+          fz < kMinCoord || fz > kMaxCoord)
+        throw std::runtime_error("global colour voxel coordinate outside supported map range");
+      const int ix = static_cast<int>(fx);
+      const int iy = static_cast<int>(fy);
+      const int iz = static_cast<int>(fz);
+      const int64_t key = globalVoxelKey(ix, iy, iz);
+      auto [it, inserted] = global_color_voxels_.try_emplace(key);
+      if (inserted)
+      {
+        auto &v = it->second;
+        v.x = p.x; v.y = p.y; v.z = p.z; v.intensity = p.intensity;
+        v.ix = ix; v.iy = iy; v.iz = iz;
+      }
+      if (enable_mean)
+      {
+        const int mx = static_cast<int>(std::floor(p.x / offline_mean_voxel_size));
+        const int my = static_cast<int>(std::floor(p.y / offline_mean_voxel_size));
+        const int mz = static_cast<int>(std::floor(p.z / offline_mean_voxel_size));
+        const int64_t mkey = globalVoxelKey(mx, my, mz);
+        auto [mit, minserted] = global_mean_cells_.try_emplace(mkey);
+        if (minserted)
+        {
+          mit->second.x = p.x; mit->second.y = p.y; mit->second.z = p.z;
+          it->second.mean_cells.push_back(mkey);
+        }
+      }
+    }
+  }
+  std::map<std::tuple<int, int, int>, size_t> chunk_lookup;
+  for (const auto &[key, v] : global_color_voxels_)
+  {
+    constexpr double kChunk = 16.0;
+    const int cx = static_cast<int>(std::floor(v.x / kChunk));
+    const int cy = static_cast<int>(std::floor(v.y / kChunk));
+    const int cz = static_cast<int>(std::floor(v.z / kChunk));
+    const std::tuple<int, int, int> ck(cx, cy, cz);
+    auto [it, inserted] = chunk_lookup.emplace(ck, global_voxel_chunks_.size());
+    if (inserted)
+    {
+      GlobalVoxelChunk chunk;
+      chunk.ix = cx; chunk.iy = cy; chunk.iz = cz;
+      global_voxel_chunks_.push_back(std::move(chunk));
+    }
+    global_voxel_chunks_[it->second].keys.push_back(key);
+  }
+  RCLCPP_INFO(this->node->get_logger(),
+              "[Offline] global colour voxels: %zu at %.3f m (from %zu candidate observations)",
+              global_color_voxels_.size(), global_voxel_size_,
+              std::accumulate(loaded_color_tasks_.begin(), loaded_color_tasks_.end(), size_t(0),
+                              [](size_t n, const auto &t) { return n + t.points.size(); }));
+}
+
+void LIVMapper::selectGlobalVoxelsForFrame(const V3D &camera_center)
+{
+  global_frame_voxel_ids_.clear();
+  const double radius = offline_global_color_radius;
+  const double radius_sq = radius * radius;
+  const int range = std::max(1, static_cast<int>(std::ceil(radius / 16.0)));
+  const int cx = static_cast<int>(std::floor(camera_center.x() / 16.0));
+  const int cy = static_cast<int>(std::floor(camera_center.y() / 16.0));
+  const int cz = static_cast<int>(std::floor(camera_center.z() / 16.0));
+  global_frame_voxel_ids_.reserve(200000);
+  for (const auto &chunk : global_voxel_chunks_)
+  {
+    if (std::abs(chunk.ix - cx) > range || std::abs(chunk.iy - cy) > range ||
+        std::abs(chunk.iz - cz) > range) continue;
+    for (const auto key : chunk.keys)
+    {
+      const auto &v = global_color_voxels_.at(key);
+      const double dx = v.x - camera_center.x();
+      const double dy = v.y - camera_center.y();
+      const double dz = v.z - camera_center.z();
+      if (dx * dx + dy * dy + dz * dz > radius_sq) continue;
+      global_frame_voxel_ids_.push_back(key);
+    }
+  }
+  ++global_color_candidates_;
+}
+
+void LIVMapper::accumulateGlobalColor(size_t point_index, const PointTypeRGB &color, double depth,
+                                      float u, float v, int image_w, int image_h)
+{
+  if (point_index >= global_frame_voxel_ids_.size()) return;
+  const int64_t key = global_frame_voxel_ids_[point_index];
+  auto it = global_color_voxels_.find(key);
+  if (it == global_color_voxels_.end()) return;
+  auto &voxel = it->second;
+  const float dx = (u - 0.5f * image_w) / std::max(1.0f, 0.5f * image_w);
+  const float dy = (v - 0.5f * image_h) / std::max(1.0f, 0.5f * image_h);
+  const double center = std::clamp(1.0 - 0.35 * (dx * dx + dy * dy), 0.35, 1.0);
+  // Prefer central, reasonably close observations. All candidates reaching
+  // here have already passed the same occlusion tests as the task mode.
+  const double score = center / (1.0 + 0.05 * std::max(0.0, depth));
+  if (score > voxel.best_score)
+  {
+    voxel.best_score = score;
+    voxel.best_r = color.r; voxel.best_g = color.g; voxel.best_b = color.b;
+    voxel.best_task = recolor_task_;
+    voxel.best_gain = recolor_gain_;
+  }
+  const double w = score;
+  voxel.weighted_r += w * color.r;
+  voxel.weighted_g += w * color.g;
+  voxel.weighted_b += w * color.b;
+  voxel.weight_sum += w;
+  ++voxel.observations;
+  ++global_color_accepted_;
+}
+
+void LIVMapper::accumulateMeanCellsForVoxel(int64_t voxel_key, const M3D &Rcw, const V3D &Pcw,
+                                            const cv::Mat &image, double gain,
+                                            const cv::Mat &zmin, const cv::Mat &surface_depth,
+                                            int image_w, int image_h)
+{
+  auto vit = global_color_voxels_.find(voxel_key);
+  if (vit == global_color_voxels_.end()) return;
+  for (const int64_t mkey : vit->second.mean_cells)
+  {
+    auto mit = global_mean_cells_.find(mkey);
+    if (mit == global_mean_cells_.end()) continue;
+    auto &cell = mit->second;
+    const V3D pf = Rcw * V3D(cell.x, cell.y, cell.z) + Pcw;
+    if (pf.z() <= 0.1) continue;
+    const V2D pc = vio_manager->cam->world2cam(pf);
+    if (!pc.allFinite() || pc.x() < 1.0 || pc.x() > image_w - 2.0 ||
+        pc.y() < 1.0 || pc.y() > image_h - 2.0) continue;
+    const int iu = static_cast<int>(pc.x()), iv = static_cast<int>(pc.y());
+    const float zref = zmin.at<float>(iv, iu);
+    const float threshold = zref + occlusion_depth_bias + occlusion_rel_depth_bias * zref;
+    if (zref < std::numeric_limits<float>::max() * 0.5f && pf.z() > threshold) continue;
+    if (occlusion_color_test && occlusion_surface_test)
+    {
+      const float surface_z = surface_depth.at<float>(iv, iu);
+      if (std::isfinite(surface_z) && surface_z > 0.1f &&
+          surface_z < std::numeric_limits<float>::max() * 0.5f &&
+          pf.z() > surface_z + std::max(0.5f, 0.15f * surface_z))
+        continue;
+    }
+    V3F pixel = vio_manager->getInterpolatedPixel(image, pc);
+    if (photometric_compensation)
+    {
+      pixel[0] = std::clamp(pixel[0] * static_cast<float>(gain), 0.0f, 255.0f);
+      pixel[1] = std::clamp(pixel[1] * static_cast<float>(gain), 0.0f, 255.0f);
+      pixel[2] = std::clamp(pixel[2] * static_cast<float>(gain), 0.0f, 255.0f);
+    }
+    const double dx = (pc.x() - 0.5 * image_w) / std::max(1.0, 0.5 * image_w);
+    const double dy = (pc.y() - 0.5 * image_h) / std::max(1.0, 0.5 * image_h);
+    const double center = std::clamp(1.0 - 0.35 * (dx * dx + dy * dy), 0.35, 1.0);
+    const double w = center / (1.0 + 0.05 * std::max(0.0, pf.z()));
+    cell.weighted_r += w * pixel[2];
+    cell.weighted_g += w * pixel[1];
+    cell.weighted_b += w * pixel[0];
+    cell.weight_sum += w;
+    const uint32_t packed = (static_cast<uint32_t>(pixel[2]) << 16) |
+                            (static_cast<uint32_t>(pixel[1]) << 8) |
+                            static_cast<uint32_t>(pixel[0]);
+    const uint32_t sample_index = cell.observations;
+    if (offline_cell_color_stat == "median" || offline_cell_color_stat == "hybrid")
+    {
+      if (sample_index < cell.rgb_samples.size())
+        cell.rgb_samples[sample_index] = packed;
+      else if (sample_index % 8u == 0u)
+        cell.rgb_samples[(sample_index / 8u) % cell.rgb_samples.size()] = packed;
+    }
+    ++cell.observations;
+  }
+}
+
+void LIVMapper::accumulateSelfPointColor(const PointTypeRGB &color,
+                                          const PointTypeRGB &world_point,
+                                          double depth, float u, float v,
+                                          int image_w, int image_h)
+{
+  const double cell_size = offline_mean_voxel_size;
+  const int cx = static_cast<int>(std::floor(world_point.x / cell_size));
+  const int cy = static_cast<int>(std::floor(world_point.y / cell_size));
+  const int cz = static_cast<int>(std::floor(world_point.z / cell_size));
+  const double dx = (u - 0.5f * image_w) / std::max(1.0f, 0.5f * image_w);
+  const double dy = (v - 0.5f * image_h) / std::max(1.0f, 0.5f * image_h);
+  const double center = std::clamp(1.0 - 0.35 * (dx * dx + dy * dy), 0.35, 1.0);
+  const double w = center / (1.0 + 0.05 * std::max(0.0, depth));
+  const int64_t mkey = globalVoxelKey(cx, cy, cz);
+  auto mit = global_mean_cells_.find(mkey);
+  if (mit == global_mean_cells_.end()) return;
+  auto &cell = mit->second;
+  cell.weighted_r += w * color.r;
+  cell.weighted_g += w * color.g;
+  cell.weighted_b += w * color.b;
+  cell.weight_sum += w;
+  ++cell.observations;
+
+  const double voxel_size = offline_global_voxel_size;
+  const int vx = static_cast<int>(std::floor(world_point.x / voxel_size));
+  const int vy = static_cast<int>(std::floor(world_point.y / voxel_size));
+  const int vz = static_cast<int>(std::floor(world_point.z / voxel_size));
+  auto vit = global_color_voxels_.find(globalVoxelKey(vx, vy, vz));
+  if (vit == global_color_voxels_.end()) return;
+  auto &voxel = vit->second;
+  voxel.weighted_r += w * color.r;
+  voxel.weighted_g += w * color.g;
+  voxel.weighted_b += w * color.b;
+  voxel.weight_sum += w;
+  ++voxel.observations;
+}
+
+void LIVMapper::saveSelfColorCloud()
+{
+  PointCloudXYZRGB cells;
+  cells.reserve(global_mean_cells_.size());
+  size_t observed_cells = 0;
+  size_t fallback_cells = 0;
+  for (const auto &[vkey, voxel] : global_color_voxels_)
+  {
+    const bool voxel_has_color = voxel.weight_sum > 0.0 && voxel.observations > 0;
+    uint8_t vr = 0, vg = 0, vb = 0;
+    if (voxel_has_color)
+    {
+      vr = static_cast<uint8_t>(std::clamp(voxel.weighted_r / voxel.weight_sum + 0.5, 0.0, 255.0));
+      vg = static_cast<uint8_t>(std::clamp(voxel.weighted_g / voxel.weight_sum + 0.5, 0.0, 255.0));
+      vb = static_cast<uint8_t>(std::clamp(voxel.weighted_b / voxel.weight_sum + 0.5, 0.0, 255.0));
+    }
+    for (const int64_t mkey : voxel.mean_cells)
+    {
+      auto mit = global_mean_cells_.find(mkey);
+      if (mit == global_mean_cells_.end()) continue;
+      const auto &cell = mit->second;
+      PointTypeRGB p;
+      p.x = cell.x; p.y = cell.y; p.z = cell.z;
+      if (cell.observations > 0 && cell.weight_sum > 0.0)
+      {
+        p.r = static_cast<uint8_t>(std::clamp(cell.weighted_r / cell.weight_sum + 0.5, 0.0, 255.0));
+        p.g = static_cast<uint8_t>(std::clamp(cell.weighted_g / cell.weight_sum + 0.5, 0.0, 255.0));
+        p.b = static_cast<uint8_t>(std::clamp(cell.weighted_b / cell.weight_sum + 0.5, 0.0, 255.0));
+        ++observed_cells;
+      }
+      else if (voxel_has_color)
+      {
+        p.r = vr; p.g = vg; p.b = vb;
+        ++fallback_cells;
+      }
+      else
+      {
+        continue;
+      }
+      p.a = kColorSampledAlpha;
+      cells.push_back(p);
+    }
+  }
+  const std::string dir = std::string(ROOT_DIR) + "Log/pcd/";
+  std::filesystem::create_directories(dir);
+  auto write = [&](const std::string &name, const PointCloudXYZRGB &cloud) {
+    if (cloud.empty()) return;
+    pcl::PCDWriter writer;
+    const int rc = writer.writeBinary(dir + name, cloud);
+    if (rc != 0) throw std::runtime_error("failed writing self colour PCD " + name);
+    RCLCPP_INFO(this->node->get_logger(), "[Offline] self PCD %s points=%zu",
+                name.c_str(), cloud.size());
+  };
+  write("global_color_self.pcd", cells);
+  if (offline_global_export_raw && self_raw_cloud_ && !self_raw_cloud_->empty())
+    write("global_color_self_raw.pcd", *self_raw_cloud_);
+  RCLCPP_INFO(this->node->get_logger(),
+              "[Offline] self colour: observed cells=%zu fallback cells=%zu total cells=%zu raw points=%zu",
+              observed_cells, fallback_cells, global_mean_cells_.size(),
+              self_raw_cloud_ ? self_raw_cloud_->size() : size_t(0));
+  if (self_raw_cloud_) self_raw_cloud_.reset();
+}
+
+// Hybrid export: keep the sharp per-point best-view colour except where it
+// diverges strongly from the multi-view consensus (weighted mean). Requiring a
+// high spatial step was too strict: the wrong dark samples caused by occluded
+// ground/car-body visibility holes are spatially coherent (low gradient), so
+// they survived as large dark patches. Any cell or voxel whose best-view
+// colour deviates from the multi-view mean by kHybridDivThreshold is replaced
+// with that mean, which is dominated by the bright consistent views.
+constexpr int kHybridDivThreshold = 48;
+
+void LIVMapper::computeHybridCellColors()
+{
+
+  // Pass A: sample each cell centre with its owning voxel's best view.
+  for (const auto &[key, v] : global_color_voxels_)
+  {
+    if (v.mean_cells.empty() || !(v.best_task && v.best_task->image_raw_time > 0.0)) continue;
+    auto image_it = recolor_images_by_raw_.find(v.best_task->image_raw_time);
+    if (image_it == recolor_images_by_raw_.end() || image_it->second.empty()) continue;
+    const auto &t = *v.best_task;
+    const M3D R = Eigen::Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>>(t.Rcw.data());
+    const V3D P(t.Pcw[0], t.Pcw[1], t.Pcw[2]);
+    for (const int64_t mkey : v.mean_cells)
+    {
+      auto mit = global_mean_cells_.find(mkey);
+      if (mit == global_mean_cells_.end()) continue;
+      auto &cell = mit->second;
+      const V3D pf = R * V3D(cell.x, cell.y, cell.z) + P;
+      if (pf.z() <= 0.1) continue;
+      const V2D pc = vio_manager->cam->world2cam(pf);
+      if (!pc.allFinite() || pc.x() < 0.0 || pc.y() < 0.0 ||
+          pc.x() > image_it->second.cols - 1 || pc.y() > image_it->second.rows - 1)
+        continue;
+      V3F pixel = vio_manager->getInterpolatedPixel(image_it->second, pc);
+      if (photometric_compensation)
+      {
+        pixel[0] = std::clamp(pixel[0] * static_cast<float>(v.best_gain), 0.0f, 255.0f);
+        pixel[1] = std::clamp(pixel[1] * static_cast<float>(v.best_gain), 0.0f, 255.0f);
+        pixel[2] = std::clamp(pixel[2] * static_cast<float>(v.best_gain), 0.0f, 255.0f);
+      }
+      cell.best_rgb = (static_cast<uint32_t>(pixel[2]) << 16) |
+                      (static_cast<uint32_t>(pixel[1]) << 8) |
+                      static_cast<uint32_t>(pixel[0]);
+      cell.best_observations = 1;
+    }
+  }
+
+  // Pass B: replace cells whose best-view colour is a strong outlier against
+  // the multi-view weighted-mean consensus; write the final colour back into
+  // best_rgb so exports need a single lookup.
+  size_t hybrid_fallback_cells = 0;
+  for (auto &[key, cell] : global_mean_cells_)
+  {
+    (void)key;
+    if (cell.best_observations == 0 || cell.weight_sum <= 0.0) continue;
+    const uint8_t mr = static_cast<uint8_t>(
+        std::clamp(std::lround(cell.weighted_r / cell.weight_sum), 0L, 255L));
+    const uint8_t mg = static_cast<uint8_t>(
+        std::clamp(std::lround(cell.weighted_g / cell.weight_sum), 0L, 255L));
+    const uint8_t mb = static_cast<uint8_t>(
+        std::clamp(std::lround(cell.weighted_b / cell.weight_sum), 0L, 255L));
+    const int div = std::max({std::abs(static_cast<int>((cell.best_rgb >> 16) & 0xff) - static_cast<int>(mr)),
+                              std::abs(static_cast<int>((cell.best_rgb >> 8) & 0xff) - static_cast<int>(mg)),
+                              std::abs(static_cast<int>(cell.best_rgb & 0xff) - static_cast<int>(mb))});
+    if (div >= kHybridDivThreshold)
+    {
+      cell.hybrid_fallback = 1;
+      cell.best_rgb = (static_cast<uint32_t>(mr) << 16) |
+                      (static_cast<uint32_t>(mg) << 8) |
+                      static_cast<uint32_t>(mb);
+      ++hybrid_fallback_cells;
+    }
+  }
+
+  // Pass C: apply the same consensus guard to the 5 cm voxel best colours so
+  // the best-view cloud does not keep coherent through-window / occluded dark
+  // patches.
+  size_t voxel_consensus_replaced = 0;
+  for (auto &[key, v] : global_color_voxels_)
+  {
+    (void)key;
+    if (v.weight_sum <= 0.0) continue;
+    const uint8_t mr = static_cast<uint8_t>(
+        std::clamp(std::lround(v.weighted_r / v.weight_sum), 0L, 255L));
+    const uint8_t mg = static_cast<uint8_t>(
+        std::clamp(std::lround(v.weighted_g / v.weight_sum), 0L, 255L));
+    const uint8_t mb = static_cast<uint8_t>(
+        std::clamp(std::lround(v.weighted_b / v.weight_sum), 0L, 255L));
+    const int div = std::max({std::abs(static_cast<int>(v.best_r) - static_cast<int>(mr)),
+                              std::abs(static_cast<int>(v.best_g) - static_cast<int>(mg)),
+                              std::abs(static_cast<int>(v.best_b) - static_cast<int>(mb))});
+    if (div >= kHybridDivThreshold)
+    {
+      v.best_r = mr;
+      v.best_g = mg;
+      v.best_b = mb;
+      ++voxel_consensus_replaced;
+    }
+  }
+  RCLCPP_INFO(this->node->get_logger(),
+              "[Offline] hybrid: div>=%d; fallback cells %zu / %zu; voxel consensus replaced %zu / %zu",
+              kHybridDivThreshold,
+              hybrid_fallback_cells, global_mean_cells_.size(),
+              voxel_consensus_replaced, global_color_voxels_.size());
+}
+
+void LIVMapper::saveGlobalColorCloud()
+{
+  if (offline_cell_color_stat == "hybrid") computeHybridCellColors();
+  PointCloudXYZRGB best;
+  PointCloudXYZRGB mean;
+  best.reserve(global_color_voxels_.size());
+  if (offline_global_fusion != "best") mean.reserve(global_mean_cells_.size());
+  size_t colored = 0;
+  for (const auto &[key, v] : global_color_voxels_)
+  {
+    if (v.observations == 0 && !offline_global_keep_uncolored) continue;
+    PointTypeRGB p;
+    p.x = v.x; p.y = v.y; p.z = v.z;
+    p.a = v.observations > 0 ? kColorSampledAlpha : kUncoloredAlpha;
+    if (v.observations > 0)
+    {
+      ++colored;
+      p.r = v.best_r; p.g = v.best_g; p.b = v.best_b;
+    }
+    else p.r = p.g = p.b = 0;
+    if (offline_global_fusion == "both" || offline_global_fusion == "best") best.push_back(p);
+  }
+  size_t mean_colored = 0;
+  if (offline_global_fusion != "best")
+  {
+    for (const auto &[key, cell] : global_mean_cells_)
+    {
+      if (cell.observations == 0) continue;
+      PointTypeRGB p;
+      p.x = cell.x; p.y = cell.y; p.z = cell.z;
+      p.a = cell.observations > 0 ? kColorSampledAlpha : kUncoloredAlpha;
+      if (cell.observations > 0)
+      {
+        ++mean_colored;
+        const size_t count = std::min<size_t>(cell.observations, cell.rgb_samples.size());
+        if (offline_cell_color_stat == "median" || offline_cell_color_stat == "hybrid")
+        {
+          std::array<uint8_t, 7> rr{}, gg{}, bb{};
+          for (size_t i = 0; i < count; ++i)
+          {
+            rr[i] = (cell.rgb_samples[i] >> 16) & 0xff;
+            gg[i] = (cell.rgb_samples[i] >> 8) & 0xff;
+            bb[i] = cell.rgb_samples[i] & 0xff;
+          }
+          const size_t mid = count / 2;
+          std::nth_element(rr.begin(), rr.begin() + mid, rr.begin() + count);
+          std::nth_element(gg.begin(), gg.begin() + mid, gg.begin() + count);
+          std::nth_element(bb.begin(), bb.begin() + mid, bb.begin() + count);
+          if (offline_cell_color_stat == "median" || cell.best_observations == 0 || count == 0)
+          {
+            p.r = rr[mid]; p.g = gg[mid]; p.b = bb[mid];
+          }
+          else
+          {
+            // Hybrid final colour: consensus (median) where fallback was
+            // triggered, otherwise the sharp best-view sample.
+            p.r = (cell.best_rgb >> 16) & 0xff;
+            p.g = (cell.best_rgb >> 8) & 0xff;
+            p.b = cell.best_rgb & 0xff;
+          }
+        }
+        else
+        {
+          p.r = static_cast<uint8_t>(std::clamp(cell.weighted_r / cell.weight_sum + 0.5, 0.0, 255.0));
+          p.g = static_cast<uint8_t>(std::clamp(cell.weighted_g / cell.weight_sum + 0.5, 0.0, 255.0));
+          p.b = static_cast<uint8_t>(std::clamp(cell.weighted_b / cell.weight_sum + 0.5, 0.0, 255.0));
+        }
+      }
+      else p.r = p.g = p.b = 0;
+      mean.push_back(p);
+    }
+    RCLCPP_INFO(this->node->get_logger(), "[Offline] cell color stat=%s; cells %.4f m: %zu colored / %zu total",
+                offline_cell_color_stat.c_str(), offline_mean_voxel_size,
+                mean_colored, global_mean_cells_.size());
+  }
+  const std::string dir = std::string(ROOT_DIR) + "Log/pcd/";
+  std::filesystem::create_directories(dir);
+  auto write = [&](const std::string &name, const PointCloudXYZRGB &cloud) {
+    if (cloud.empty()) return;
+    pcl::PCDWriter writer;
+    const int rc = writer.writeBinary(dir + name, cloud);
+    if (rc != 0) throw std::runtime_error("failed writing global colour PCD " + name);
+    RCLCPP_INFO(this->node->get_logger(), "[Offline] global PCD %s points=%zu",
+                name.c_str(), cloud.size());
+  };
+  if (offline_global_fusion == "both" || offline_global_fusion == "best")
+    write("global_color_best.pcd", best);
+  if (offline_global_fusion == "both" || offline_global_fusion == "mean")
+  {
+    std::string mean_name;
+    if (offline_cell_color_stat == "median") mean_name = "global_color_median.pcd";
+    else if (offline_cell_color_stat == "hybrid") mean_name = "global_color_hybrid.pcd";
+    else mean_name = "global_color_mean.pcd";
+    write(mean_name, mean);
+  }
+  if (offline_global_export_raw)
+  {
+    PointCloudXYZRGB raw_best;
+    PointCloudXYZRGB raw_mean;
+    raw_best.reserve(colored * 2);
+    raw_mean.reserve(colored * 2);
+    size_t raw_bilinear_samples = 0;
+    size_t raw_fallback_samples = 0;
+    for (const auto &task : loaded_color_tasks_)
+    {
+      for (const auto &p : task.points)
+      {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+        const double fx = std::floor(p.x / global_voxel_size_);
+        const double fy = std::floor(p.y / global_voxel_size_);
+        const double fz = std::floor(p.z / global_voxel_size_);
+        const auto it = global_color_voxels_.find(globalVoxelKey(
+            static_cast<int>(fx), static_cast<int>(fy), static_cast<int>(fz)));
+        if (it == global_color_voxels_.end() || it->second.observations == 0) continue;
+        const auto &v = it->second;
+        PointTypeRGB q;
+        q.x = p.x; q.y = p.y; q.z = p.z; q.a = kColorSampledAlpha;
+        if (offline_global_fusion == "both" || offline_global_fusion == "best")
+        {
+          bool sampled = false;
+          if (v.best_task && v.best_task->image_raw_time > 0.0)
+          {
+            auto image_it = recolor_images_by_raw_.find(v.best_task->image_raw_time);
+            if (image_it != recolor_images_by_raw_.end() && !image_it->second.empty())
+            {
+              const auto &t = *v.best_task;
+              const M3D R = Eigen::Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>>(t.Rcw.data());
+              const V3D P(t.Pcw[0], t.Pcw[1], t.Pcw[2]);
+              const V3D pf = R * V3D(p.x, p.y, p.z) + P;
+              if (pf.z() > 0.1)
+              {
+                const V2D pc = vio_manager->cam->world2cam(pf);
+                if (pc.allFinite() && pc.x() >= 0.0 && pc.y() >= 0.0 &&
+                    pc.x() <= image_it->second.cols - 1 &&
+                    pc.y() <= image_it->second.rows - 1)
+                {
+                  V3F pixel = vio_manager->getInterpolatedPixel(image_it->second, pc);
+                  if (photometric_compensation)
+                  {
+                    pixel[0] = std::clamp(pixel[0] * static_cast<float>(v.best_gain), 0.0f, 255.0f);
+                    pixel[1] = std::clamp(pixel[1] * static_cast<float>(v.best_gain), 0.0f, 255.0f);
+                    pixel[2] = std::clamp(pixel[2] * static_cast<float>(v.best_gain), 0.0f, 255.0f);
+                  }
+                  q.r = pixel[2]; q.g = pixel[1]; q.b = pixel[0];
+                  sampled = true;
+                  ++raw_bilinear_samples;
+                }
+              }
+            }
+          }
+          if (!sampled)
+          {
+            q.r = v.best_r; q.g = v.best_g; q.b = v.best_b;
+            ++raw_fallback_samples;
+          }
+          if (offline_cell_color_stat == "hybrid")
+          {
+            const double cmx = std::floor(p.x / offline_mean_voxel_size);
+            const double cmy = std::floor(p.y / offline_mean_voxel_size);
+            const double cmz = std::floor(p.z / offline_mean_voxel_size);
+            auto mit = global_mean_cells_.find(globalVoxelKey(
+                static_cast<int>(cmx), static_cast<int>(cmy), static_cast<int>(cmz)));
+            if (mit != global_mean_cells_.end() && mit->second.hybrid_fallback)
+            {
+              const uint32_t c = mit->second.best_rgb;
+              q.r = (c >> 16) & 0xff; q.g = (c >> 8) & 0xff; q.b = c & 0xff;
+            }
+          }
+          raw_best.push_back(q);
+        }
+        // raw_mean requires retaining every selected view for per-point
+        // reprojection. Until then only raw_best is exported at raw resolution.
+      }
+    }
+    RCLCPP_INFO(this->node->get_logger(),
+                "[Offline] raw best bilinear samples=%zu fallback=%zu",
+                raw_bilinear_samples, raw_fallback_samples);
+    if (offline_global_fusion == "both" || offline_global_fusion == "best")
+      write("global_color_raw_best.pcd", raw_best);
+    if (offline_global_fusion == "both" || offline_global_fusion == "mean")
+      RCLCPP_WARN(this->node->get_logger(),
+                  "[Offline] raw mean export is disabled; use voxel mean or raw best bilinear");
+  }
+  recolor_colored_total_ = colored;
+  recolor_uncolored_total_ = global_color_voxels_.size() - colored;
+}
+
+void LIVMapper::runOfflineRecolor()
+{
+  const std::string path = offline_source_map_dir_ + "/color_tasks.bin";
+  std::string error;
+  if (!fl2_offline::ColorMapReader::read(path, loaded_color_tasks_, error))
+    throw std::runtime_error(error);
+  if (loaded_color_tasks_.empty()) throw std::runtime_error("offline color map has no tasks");
+  // Compatibility with early complete maps: LIO borrowed an already consumed
+  // image but raw was recovered from a queue that no longer contained it.
+  // Recover the local fixed/TD mapping image_time-raw from nearby records.
+  size_t inferred_raw_count = 0;
+  for (size_t i = 0; i < loaded_color_tasks_.size(); ++i)
+  {
+    auto &task = loaded_color_tasks_[i];
+    if (task.image_raw_time > 0.0 || task.image_time <= 0.0 || task.source != 0u) continue;
+    constexpr size_t kMaxNeighborDistance = 64;
+    size_t prev = i, next = i + 1;
+    while (prev > 0 && i - prev < kMaxNeighborDistance)
+    {
+      --prev;
+      const auto &candidate = loaded_color_tasks_[prev];
+      if (candidate.image_raw_time > 0.0 && candidate.image_time > 0.0) break;
+    }
+    if (prev < i && !(loaded_color_tasks_[prev].image_raw_time > 0.0 &&
+                      loaded_color_tasks_[prev].image_time > 0.0)) prev = i;
+    while (next < loaded_color_tasks_.size() && next - i <= kMaxNeighborDistance)
+    {
+      const auto &candidate = loaded_color_tasks_[next];
+      if (candidate.image_raw_time > 0.0 && candidate.image_time > 0.0) break;
+      ++next;
+    }
+    if (next >= loaded_color_tasks_.size() ||
+        !(loaded_color_tasks_[next].image_raw_time > 0.0 &&
+          loaded_color_tasks_[next].image_time > 0.0)) next = loaded_color_tasks_.size();
+    double delta = 0.0;
+    if (prev < i && next < loaded_color_tasks_.size())
+    {
+      const double d0 = loaded_color_tasks_[prev].image_time - loaded_color_tasks_[prev].image_raw_time;
+      const double d1 = loaded_color_tasks_[next].image_time - loaded_color_tasks_[next].image_raw_time;
+      const double a = static_cast<double>(i - prev) / static_cast<double>(next - prev);
+      delta = (1.0 - a) * d0 + a * d1;
+    }
+    else if (prev < i)
+      delta = loaded_color_tasks_[prev].image_time - loaded_color_tasks_[prev].image_raw_time;
+    else if (next < loaded_color_tasks_.size())
+      delta = loaded_color_tasks_[next].image_time - loaded_color_tasks_[next].image_raw_time;
+    else
+      continue;
+    task.image_raw_time = task.image_time - delta;
+    task.raw_inferred = true;
+    ++inferred_raw_count;
+  }
+  std::vector<double> exposures;
+  exposures.reserve(loaded_color_tasks_.size());
+  for (const auto &task : loaded_color_tasks_)
+    if (std::isfinite(task.inv_expo_time) && task.inv_expo_time > 1e-6)
+      exposures.push_back(task.inv_expo_time);
+  if (!exposures.empty())
+  {
+    std::sort(exposures.begin(), exposures.end());
+    recolor_median_inv_expo_ = exposures[exposures.size() / 2];
+  }
+  if (photometric_reference_inv_expo > 1e-6)
+    recolor_median_inv_expo_ = photometric_reference_inv_expo;
+  const bool global_mode = offline_recolor_mode == "global";
+  const bool self_mode = offline_recolor_mode == "self";
+  self_recolor_active_ = self_mode;
+  if (global_mode || self_mode) buildGlobalColorVoxels();
+  if (self_mode)
+  {
+    self_raw_cloud_.reset(new PointCloudXYZRGB());
+    self_raw_cloud_->reserve(8000000);
+  }
+  buildGlobalOcclusionIndex();
+  RCLCPP_INFO(this->node->get_logger(),
+              "[Offline] recolor loaded %zu tasks, %zu points, mode=%s reference_inv_expo=%.9f photometric=%d global_occ=%d",
+              loaded_color_tasks_.size(),
+              std::accumulate(loaded_color_tasks_.begin(), loaded_color_tasks_.end(), size_t(0),
+                              [](size_t n, const auto &t) { return n + t.points.size(); }),
+              offline_recolor_mode.c_str(), recolor_median_inv_expo_,
+              photometric_compensation ? 1 : 0, offline_global_occlusion ? 1 : 0);
+  if (inferred_raw_count > 0)
+    RCLCPP_WARN(this->node->get_logger(),
+                "[Offline] inferred raw stamps for %zu legacy borrowed-image tasks",
+                inferred_raw_count);
+  if (offline_only_inferred_raw)
+  {
+    std::vector<fl2_offline::ColorTask> selected;
+    selected.reserve(inferred_raw_count);
+    for (auto &task : loaded_color_tasks_)
+      if (task.raw_inferred)
+      {
+        task.original_id = task.id;
+        selected.push_back(std::move(task));
+      }
+    loaded_color_tasks_ = std::move(selected);
+    if (loaded_color_tasks_.empty())
+      throw std::runtime_error("offline.only_inferred_raw requested but no inferred-raw tasks");
+    RCLCPP_WARN(this->node->get_logger(),
+                "[Offline] recovery mode: reproject %zu inferred-raw tasks only",
+                loaded_color_tasks_.size());
+  }
+  if (global_mode && offline_global_dedup_images)
+  {
+    std::unordered_map<int64_t, size_t> best_by_raw;
+    auto rank = [](const fl2_offline::ColorTask &t) {
+      return t.source == 1u ? 2 : (t.source == 2u ? 1 : 0);
+    };
+    for (size_t i = 0; i < loaded_color_tasks_.size(); ++i)
+    {
+      const auto &t = loaded_color_tasks_[i];
+      if (t.image_raw_time <= 0.0) continue;
+      const int64_t raw_key = static_cast<int64_t>(std::llround(t.image_raw_time * 1e6));
+      auto [it, inserted] = best_by_raw.emplace(raw_key, i);
+      if (!inserted && rank(t) > rank(loaded_color_tasks_[it->second]))
+      {
+        global_skip_task_ids_.insert(loaded_color_tasks_[it->second].id);
+        it->second = i;
+      }
+      else if (!inserted) global_skip_task_ids_.insert(t.id);
+    }
+  }
+  global_color_active_ = global_mode;
+  recolor_active_ = true;
+  while (rclcpp::ok() && recolor_cursor_ < loaded_color_tasks_.size())
+  {
+    // Keep spinning between tasks so images queued by the ROS executor are
+    // moved into the offline queue even when no task is currently waiting.
+    rclcpp::spin_some(this->node);
+    const auto &next_task = loaded_color_tasks_[recolor_cursor_];
+    if (global_mode && global_skip_task_ids_.count(next_task.id))
+    {
+      ++global_color_duplicate_images_;
+      ++recolor_cursor_;
+      continue;
+    }
+    processNextRecolorTask(true);
+  }
+  recolor_active_ = false;
+  global_color_active_ = false;
+  if (recolor_cursor_ != loaded_color_tasks_.size())
+    throw std::runtime_error("recolour interrupted after " + std::to_string(recolor_cursor_) +
+                             "/" + std::to_string(loaded_color_tasks_.size()) + " tasks");
+  if (global_mode) saveGlobalColorCloud();
+  else if (self_mode) saveSelfColorCloud();
+  else savePCD();
+  std::ofstream summary(std::string(ROOT_DIR) + "Log/offline_recolor_summary.txt", std::ios::out);
+  if (!summary) throw std::runtime_error("cannot write offline recolor summary");
+  summary << "status " << (recolor_missing_image_count_ == 0 ? "success" : "completed_with_missing_images")
+          << "\nmode " << offline_recolor_mode
+          << "\ncell_color_stat " << offline_cell_color_stat
+          << "\nmean_voxel_size " << offline_mean_voxel_size
+          << "\ntasks " << recolor_cursor_ << "\nimages " << recolor_image_count_
+          << "\nmissing_images " << recolor_missing_image_count_
+          << "\ncolored " << recolor_colored_total_
+          << "\nuncolored " << recolor_uncolored_total_
+          << "\nreference_inv_expo " << recolor_median_inv_expo_
+          << "\nglobal_occ_projected " << global_occ_projected_total_;
+  if (global_mode)
+    summary << "\nvoxels " << global_color_voxels_.size()
+            << "\ncolor_observations " << global_color_accepted_
+            << "\nduplicate_image_tasks_skipped " << global_color_duplicate_images_;
+  if (self_mode)
+  {
+    size_t observed_cells = 0;
+    for (const auto &[key, cell] : global_mean_cells_)
+      if (cell.observations > 0) ++observed_cells;
+    summary << "\nvoxels " << global_color_voxels_.size()
+            << "\ncells " << global_mean_cells_.size()
+            << "\nself_observed_cells " << observed_cells;
+  }
+  summary << "\n";
+  RCLCPP_INFO(this->node->get_logger(),
+              "[Offline] recolor done tasks=%zu missing_images=%zu colored=%llu uncolored=%llu",
+              recolor_cursor_, recolor_missing_image_count_,
+              static_cast<unsigned long long>(recolor_colored_total_),
+              static_cast<unsigned long long>(recolor_uncolored_total_));
 }
 
 bool LIVMapper::interpolateLioColorPose(double t, M3D &Rwi, V3D &Pwi) const
@@ -1167,10 +2291,12 @@ bool LIVMapper::interpolateLioColorPose(double t, M3D &Rwi, V3D &Pwi) const
   return true;
 }
 
-bool LIVMapper::selectColorImageByOffset(double base_t, cv::Mat &selected, double &selected_t)
+bool LIVMapper::selectColorImageByOffset(double base_t, cv::Mat &selected, double &selected_t,
+                                          double *selected_raw_t)
 {
   selected.release();
   selected_t = -1.0;
+  if (selected_raw_t) *selected_raw_t = -1.0;
   if (color_image_frame_offset == 0) return false;
   if (base_t <= 0.0)
   {
@@ -1227,6 +2353,7 @@ bool LIVMapper::selectColorImageByOffset(double base_t, cv::Mat &selected, doubl
   }
   selected = sample.image.clone();
   selected_t = sample.t;
+  if (selected_raw_t) *selected_raw_t = sample.raw_t;
   ++color_image_shift_applied_total_;
   if (color_image_shift_applied_total_ <= 10 || color_image_shift_applied_total_ % 200 == 0)
     RCLCPP_INFO(this->node->get_logger(),
@@ -1560,11 +2687,10 @@ void LIVMapper::img_cbk(const sensor_msgs::msg::Image::ConstSharedPtr &msg_in)
   // Apply scale only to the raw device clock, not to the estimated correction.
   const double msg_stamp_sec = stamp2Sec(msg->header.stamp);
   double msg_header_time = img_time_scale * msg_stamp_sec + img_time_offset;
-  if (abs(msg_header_time - last_timestamp_img) < 0.001) return;
+  if (!recolor_active_ && abs(msg_header_time - last_timestamp_img) < 0.001) return;
   RCLCPP_INFO(this->node->get_logger(), "Get image, its header time: %.6f", msg_header_time);
-  if (last_timestamp_lidar < 0) return;
-
-  if (msg_header_time < last_timestamp_img)
+  if (last_timestamp_lidar < 0 && offline_mode != "recolor") return;
+  if (!recolor_active_ && msg_header_time < last_timestamp_img)
   {
     RCLCPP_ERROR(this->node->get_logger(), "image loop back. \n");
     return;
@@ -1574,7 +2700,7 @@ void LIVMapper::img_cbk(const sensor_msgs::msg::Image::ConstSharedPtr &msg_in)
 
   double img_time_correct = msg_header_time; // last_timestamp_lidar + 0.105;
 
-  if (img_time_correct - last_timestamp_img < 0.02)
+  if (!recolor_active_ && img_time_correct - last_timestamp_img < 0.02)
   {
     RCLCPP_WARN(this->node->get_logger(), "Image need Jumps: %.6f", img_time_correct);
     mtx_buffer.unlock();
@@ -1620,13 +2746,23 @@ void LIVMapper::img_cbk(const sensor_msgs::msg::Image::ConstSharedPtr &msg_in)
   {
     const double rs_bulk_shift = rolling_shutter_enable ? (0.5 - rs_anchor_factor) * rs_tr_readout : 0.0;
     const double actual_img_t = img_time_correct + exposure_time_init + rs_bulk_shift;
-    color_image_history_.push_back({actual_img_t, img_cur.clone()});
+    color_image_history_.push_back({actual_img_t, msg_stamp_sec, img_cur.clone()});
     while (static_cast<int>(color_image_history_.size()) > color_image_history_size)
       color_image_history_.pop_front();
   }
 
-  img_buffer.push_back(img_cur);
-  img_time_buffer.push_back(img_time_correct);
+  if (recolor_active_)
+  {
+    recolor_image_queue_.push_back({msg_stamp_sec, img_time_correct, img_cur});
+    recolor_images_by_raw_[msg_stamp_sec] = img_cur;
+    ++recolor_image_count_;
+  }
+  if (!recolor_active_)
+  {
+    img_buffer.push_back(img_cur);
+    img_time_buffer.push_back(img_time_correct);
+    img_raw_time_buffer.push_back(msg_stamp_sec);
+  }
 
   // ROS_INFO("Correct Image time: %.6f", img_time_correct);
 
@@ -1653,6 +2789,7 @@ bool LIVMapper::prepareLivoVioMeasure(LidarMeasureGroup &meas)
   struct MeasureGroup m;
   m.vio_time = vio_pending_time_;
   m.img_time = vio_pending_img_time_;
+  m.img_raw_time = vio_pending_img_raw_time_;
   m.lio_time = meas.last_lio_update_time;
   m.img = vio_pending_img_;
   meas.measures.clear();
@@ -1661,6 +2798,7 @@ bool LIVMapper::prepareLivoVioMeasure(LidarMeasureGroup &meas)
   vio_pending_img_.release();
   vio_pending_time_ = -1.0;
   vio_pending_img_time_ = -1.0;
+  vio_pending_img_raw_time_ = -1.0;
   vio_pending_ = false;
   vio_gap_anchor_time_ = m.vio_time;
   meas.lio_vio_flg = VIO;
@@ -1677,6 +2815,7 @@ bool LIVMapper::prepareLivoVioOnlyMeasure(LidarMeasureGroup &meas, double img_t)
   struct MeasureGroup m;
   m.vio_time = img_t;
   m.img_time = img_t;
+  m.img_raw_time = img_raw_time_buffer.empty() ? -1.0 : img_raw_time_buffer.front();
   m.lio_time = prop_beg;
   m.img = img_buffer.front();
   double last_dequeued_imu_t = last_consumed_imu_t_;
@@ -1707,6 +2846,7 @@ bool LIVMapper::prepareLivoVioOnlyMeasure(LidarMeasureGroup &meas, double img_t)
 
   img_buffer.pop_front();
   img_time_buffer.pop_front();
+  if (!img_raw_time_buffer.empty()) img_raw_time_buffer.pop_front();
   meas.measures.clear();
   meas.measures.push_back(m);
   meas.lio_vio_flg = VIO;
@@ -1729,6 +2869,7 @@ bool LIVMapper::prepareLivoLioMeasure(LidarMeasureGroup &meas)
     {
       img_buffer.pop_front();
       img_time_buffer.pop_front();
+  if (!img_raw_time_buffer.empty()) img_raw_time_buffer.pop_front();
       vio_gap_anchor_time_ = img_t;
       ++vio_guard_blocked_;
       continue;
@@ -1737,6 +2878,7 @@ bool LIVMapper::prepareLivoLioMeasure(LidarMeasureGroup &meas)
     {
       img_buffer.pop_front();
       img_time_buffer.pop_front();
+  if (!img_raw_time_buffer.empty()) img_raw_time_buffer.pop_front();
       ++vio_expired_dropped_;
       continue;
     }
@@ -1746,6 +2888,7 @@ bool LIVMapper::prepareLivoLioMeasure(LidarMeasureGroup &meas)
       const double gap = img_t - vio_gap_anchor_time_;
       img_buffer.pop_front();
       img_time_buffer.pop_front();
+  if (!img_raw_time_buffer.empty()) img_raw_time_buffer.pop_front();
       vio_gap_anchor_time_ = img_t;
       ++vio_timeout_dropped_;
       if (vio_timeout_dropped_ == 1 || vio_timeout_dropped_ % 20 == 0)
@@ -1932,9 +3075,11 @@ bool LIVMapper::prepareLivoLioMeasure(LidarMeasureGroup &meas)
     vio_pending_img_ = img_buffer.front();
     vio_pending_time_ = boundary;
     vio_pending_img_time_ = img_time_buffer.front() + exposure_time_init + rs_bulk_shift;
+    vio_pending_img_raw_time_ = img_raw_time_buffer.empty() ? -1.0 : img_raw_time_buffer.front();
     vio_pending_ = true;
     img_buffer.pop_front();
     img_time_buffer.pop_front();
+  if (!img_raw_time_buffer.empty()) img_raw_time_buffer.pop_front();
   }
 
   if (cur_scan_next_ >= cur_scan_cloud_->size()) scan_active_ = false;
@@ -2142,7 +3287,7 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
       pcl_w_wait_pub_queued_ = true;
     }
 
-    if(pub_num >= pub_scan_num)
+    if(pub_num >= (recolor_active_ ? 1 : pub_scan_num))
     {
       pub_num = 1;
       projection_run = true;
@@ -2155,8 +3300,38 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
       double image_age = -1.0;
       double selected_image_time = -1.0;
       double base_image_time = -1.0;
+      double selected_raw_time = -1.0;
       bool pose_interpolated = false;
-      if (LidarMeasures.lio_vio_flg == VIO)
+      if (recolor_active_ && recolor_task_)
+      {
+        img_rgb = recolor_image_;
+        selected_image_time = recolor_task_->image_time;
+        base_image_time = recolor_task_->image_time;
+        color_Rcw_ = Eigen::Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>>(
+            recolor_task_->Rcw.data());
+        color_Pcw_ = V3D(recolor_task_->Pcw[0], recolor_task_->Pcw[1], recolor_task_->Pcw[2]);
+        color_pose_time_ = recolor_task_->seg_time;
+        image_age = 0.0;
+        if (global_color_active_)
+        {
+          selectGlobalVoxelsForFrame(-color_Rcw_.transpose() * color_Pcw_);
+          PointCloudXYZI::Ptr voxels(new PointCloudXYZI());
+          voxels->reserve(global_frame_voxel_ids_.size());
+          for (const auto key : global_frame_voxel_ids_)
+          {
+            const auto &v = global_color_voxels_.at(key);
+            PointType p;
+            p.x = v.x; p.y = v.y; p.z = v.z; p.intensity = v.intensity;
+            voxels->push_back(p);
+          }
+          pcl_wait_pub = voxels;
+          pcl_w_wait_pub = voxels;
+          size = pcl_wait_pub->size();
+          laserCloudWorldRGB->reserve(size);
+          laserCloudWorldRGBSave->reserve(size);
+        }
+      }
+      else if (LidarMeasures.lio_vio_flg == VIO)
       {
         // 与当前 VIO 帧严格对应的图像和视觉优化位姿。
         img_rgb = vio_manager->img_rgb;
@@ -2164,6 +3339,8 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
         last_color_image_time_ = LidarMeasures.measures.back().vio_time;
         last_color_image_actual_time_ = LidarMeasures.measures.back().img_time > 0.0
             ? LidarMeasures.measures.back().img_time : LidarMeasures.measures.back().vio_time;
+        last_color_image_raw_time_ = LidarMeasures.measures.back().img_raw_time;
+        selected_raw_time = last_color_image_raw_time_;
         color_Rcw_ = vio_manager->new_frame_->T_f_w_.rotationMatrix();
         color_Pcw_ = vio_manager->new_frame_->T_f_w_.translation();
         color_pose_time_ = LidarMeasures.last_lio_update_time;
@@ -2191,7 +3368,11 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
             {
               best_dt = dt;
               best_t = t;
-              if (dt <= color_image_max_age) img_rgb = img_buffer[k].clone();
+              if (dt <= color_image_max_age)
+              {
+                img_rgb = img_buffer[k].clone();
+                if (k < img_raw_time_buffer.size()) selected_raw_time = img_raw_time_buffer[k];
+              }
             }
           }
         }
@@ -2211,6 +3392,7 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
             selected_image_time = last_color_image_time_;
             base_image_time = last_color_image_actual_time_ > 0.0
                 ? last_color_image_actual_time_ : last_color_image_time_;
+            selected_raw_time = last_color_image_raw_time_;
           }
         }
         M3D Rwi = _state.rot_end;
@@ -2236,11 +3418,11 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
         color_pose_time_ = pose_interpolated ? selected_image_time : seg_t;
       }
 
-      if (color_image_frame_offset != 0 && base_image_time > 0.0)
+      if (!recolor_active_ && color_image_frame_offset != 0 && base_image_time > 0.0)
       {
         cv::Mat shifted_image;
         double shifted_time = -1.0;
-        if (selectColorImageByOffset(base_image_time, shifted_image, shifted_time))
+        if (selectColorImageByOffset(base_image_time, shifted_image, shifted_time, &selected_raw_time))
         {
           img_rgb = shifted_image;
           selected_image_time = shifted_time;
@@ -2279,6 +3461,26 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
                                  color_image_frame_offset);
           }
         }
+      }
+
+      if (!recolor_active_ && color_map_writer_)
+      {
+        double raw_t = -1.0;
+        if (selected_raw_time > 0.0)
+          raw_t = selected_raw_time;
+        else if (!img_raw_time_buffer.empty() && selected_image_time > 0.0)
+        {
+          std::lock_guard<std::mutex> lock(mtx_buffer);
+          double best_dt = std::numeric_limits<double>::max();
+          const double rs_bulk_shift = rolling_shutter_enable ? (0.5 - rs_anchor_factor) * rs_tr_readout : 0.0;
+          for (size_t k = 0; k < img_time_buffer.size() && k < img_raw_time_buffer.size(); ++k)
+          {
+            const double dt = std::abs(img_time_buffer[k] + exposure_time_init + rs_bulk_shift - selected_image_time);
+            if (dt < best_dt) { best_dt = dt; raw_t = img_raw_time_buffer[k]; }
+          }
+          if (best_dt > 0.02) raw_t = -1.0;
+        }
+        recordColorTask(raw_t, selected_image_time, base_image_time, pose_interpolated);
       }
 
       const int img_w = img_rgb.empty() ? vio_manager->cam->width() : img_rgb.cols;
@@ -2320,6 +3522,79 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
             if (pf[2] < old_z) old_z = static_cast<float>(pf[2]);
           }
         }
+      }
+
+      if (recolor_active_ && !global_color_active_ && offline_global_occlusion &&
+          occlusion_color_test && color_mode == "rgb" && recolor_task_)
+      {
+        const V3D camera_center = -color_Rcw_.transpose() * color_Pcw_;
+        const double radius = std::max(1.0, offline_global_max_distance);
+        const int cx = static_cast<int>(std::floor(camera_center.x() / 16.0));
+        const int cy = static_cast<int>(std::floor(camera_center.y() / 16.0));
+        const int cz = static_cast<int>(std::floor(camera_center.z() / 16.0));
+        const int range = std::max(1, static_cast<int>(std::ceil(radius / 16.0)));
+        size_t candidates = 0;
+        for (const auto &chunk : global_map_chunks_)
+        {
+          if (std::abs(chunk.ix - cx) > range || std::abs(chunk.iy - cy) > range ||
+              std::abs(chunk.iz - cz) > range) continue;
+          for (const auto &p : chunk.points)
+          {
+            if ((V3D(p.x, p.y, p.z) - camera_center).norm() > radius) continue;
+            V3D pf = color_Rcw_ * V3D(p.x, p.y, p.z) + color_Pcw_;
+            if (pf[2] < 0.1 || pf[2] > radius) continue;
+            V2D pc = vio_manager->cam->world2cam(pf);
+            if (!vio_manager->cam->isInFrame(pc.cast<int>(), 1)) continue;
+            const int iu = static_cast<int>(pc[0]);
+            const int iv = static_cast<int>(pc[1]);
+            float &old_z = zbuf.at<float>(iv, iu);
+            if (pf[2] < old_z) old_z = static_cast<float>(pf[2]);
+            ++candidates;
+          }
+        }
+        global_occ_projected_total_ += candidates;
+      }
+
+      // Global recolour: the pseudo cloud only holds 5 cm voxel centres, which
+      // leaves pixel-sized depth holes (and misses returns inside glass /
+      // vehicle interiors). Occluded ground and car points then slip through the
+      // sparse zbuf and sample dark pixels through the car. Fill the depth
+      // buffer with dense raw returns from temporally neighbouring scans of the
+      // (static) map; only depth is used, never colours or poses from them.
+      if (recolor_active_ && global_color_active_ && offline_global_occlusion &&
+          occlusion_color_test && color_mode == "rgb" && recolor_task_ &&
+          !loaded_color_tasks_.empty())
+      {
+        constexpr double kOccWindow = 0.5;
+        const double t_cur = recolor_task_->seg_time;
+        const double radius = std::max(1.0, offline_global_max_distance);
+        size_t lo = 0, hi = loaded_color_tasks_.size();
+        while (lo < hi)
+        {
+          const size_t mid = (lo + hi) / 2;
+          if (loaded_color_tasks_[mid].seg_time < t_cur - kOccWindow) lo = mid + 1;
+          else hi = mid;
+        }
+        size_t candidates = 0;
+        for (size_t k = lo; k < loaded_color_tasks_.size(); ++k)
+        {
+          const auto &tk = loaded_color_tasks_[k];
+          if (tk.seg_time > t_cur + kOccWindow) break;
+          for (const auto &p : tk.points)
+          {
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+            const V3D pf = color_Rcw_ * V3D(p.x, p.y, p.z) + color_Pcw_;
+            if (pf[2] < 0.1 || pf[2] > radius) continue;
+            const V2D pc = vio_manager->cam->world2cam(pf);
+            if (!vio_manager->cam->isInFrame(pc.cast<int>(), 1)) continue;
+            const int iu = static_cast<int>(pc[0]);
+            const int iv = static_cast<int>(pc[1]);
+            float &old_z = zbuf.at<float>(iv, iu);
+            if (pf[2] < old_z) old_z = static_cast<float>(pf[2]);
+            ++candidates;
+          }
+        }
+        global_occ_projected_total_ += candidates;
       }
 
       // 第一遍：仅投影当前 LIO 段，记录每个待着色点的投影。
@@ -2491,7 +3766,14 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
               const float w0 = 1.0f - w1 - w2;
               if (w0 < -1e-4f || w1 < -1e-4f || w2 < -1e-4f) continue;
               const float inv_z = w0 / z[0] + w1 / z[1] + w2 / z[2];
-              if (inv_z > 0.0f) surface_depth.at<float>(yy, xx) = 1.0f / inv_z;
+              if (inv_z <= 0.0f) continue;
+              // Keep the nearest surface: triangles are rasterized in Delaunay
+              // order, so overwriting unconditionally lets a farther background
+              // triangle hide a nearer car/occluder surface and defeats the
+              // occlusion test.
+              const float depth = 1.0f / inv_z;
+              float &dst = surface_depth.at<float>(yy, xx);
+              if (depth < dst) dst = depth;
             }
           }
         }
@@ -2581,6 +3863,13 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
             {
               V2D pc(pr.u, pr.v);
               V3F pixel = vio_manager->getInterpolatedPixel(img_rgb, pc);
+              if (recolor_active_ && photometric_compensation)
+              {
+                const float gain = static_cast<float>(recolor_gain_);
+                pixel[0] = std::clamp(pixel[0] * gain, 0.0f, 255.0f);
+                pixel[1] = std::clamp(pixel[1] * gain, 0.0f, 255.0f);
+                pixel[2] = std::clamp(pixel[2] * gain, 0.0f, 255.0f);
+              }
               pointRGB.r = pixel[2];
               pointRGB.g = pixel[1];
               pointRGB.b = pixel[0];
@@ -2593,13 +3882,26 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
         // Save exactly the published colored cloud. With
         // keep_uncolored_points=false this guarantees there are no black
         // placeholders and no divergence between ROS output and the PCD map.
-        if (have_color)
+        if (have_color && global_color_active_)
+        {
+          accumulateGlobalColor(i, pointRGB, pr.z, pr.u, pr.v, img_w, img_h);
+          if (offline_global_fusion != "best")
+            accumulateMeanCellsForVoxel(global_frame_voxel_ids_[i], color_Rcw_, color_Pcw_,
+                                        img_rgb, recolor_gain_, zmin, surface_depth,
+                                        img_w, img_h);
+        }
+        else if (have_color && self_recolor_active_)
+        {
+          accumulateSelfPointColor(pointRGB, pointRGB, pr.z, pr.u, pr.v, img_w, img_h);
+          if (self_raw_cloud_) self_raw_cloud_->push_back(pointRGB);
+        }
+        else if (have_color)
         {
           laserCloudWorldRGB->push_back(pointRGB);
           laserCloudWorldRGBSave->push_back(pointRGB);
           if (save_color_intensity) color_intensity_save_.push_back(intensity);
         }
-        else if (keep_uncolored_points)
+        else if (keep_uncolored_points && !global_color_active_)
         {
           laserCloudWorldRGBSave->push_back(pointRGB);
           if (save_color_intensity) color_intensity_save_.push_back(intensity);
@@ -2672,7 +3974,7 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
   }
   laserCloudmsg.header.stamp = this->node->get_clock()->now(); //.fromSec(last_timestamp_lidar);
   laserCloudmsg.header.frame_id = "camera_init";
-  pubLaserCloudFullRes->publish(laserCloudmsg);
+  if (offline_mode == "online" && rclcpp::ok()) pubLaserCloudFullRes->publish(laserCloudmsg);
 
   /**************** save map ****************/
   /* 1. make sure you have enough memories
@@ -2687,7 +3989,7 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
   ss_time << std::fixed << std::setprecision(6) << update_time;
 
   profile_mark("sample_done", laserCloudWorldRGBSave->size());
-  if (pcd_save_en)
+  if (pcd_save_en && !global_color_active_ && !self_recolor_active_)
   {
     static int scan_wait_num = 0;
 
@@ -2792,6 +4094,43 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
   // Otherwise an image-less/incomplete VIO attempt must not lose LIO geometry.
   if (projection_run)
   {
+    if (recolor_active_ && recolor_task_)
+    {
+      const size_t task_point_count = pcl_wait_pub->size();
+      if (!global_color_active_ && !self_recolor_active_)
+      {
+        recolor_colored_total_ += colored_points;
+        recolor_uncolored_total_ += task_point_count - colored_points;
+      }
+      else if (self_recolor_active_)
+      {
+        recolor_colored_total_ += colored_points;
+        recolor_uncolored_total_ += task_point_count - colored_points;
+      }
+      RCLCPP_INFO(this->node->get_logger(),
+                  "[Recolor] mode=%s task=%llu/%llu raw_t=%.6f src=%u expo=%.6f gain=%.4f points=%zu colored=%zu occluded=%zu saved=%zu totals(color=%llu uncolored=%llu)",
+                  global_color_active_ ? "global" : (self_recolor_active_ ? "self" : "tasks"),
+                  static_cast<unsigned long long>(recolor_task_->original_id ? recolor_task_->original_id : recolor_task_->id),
+                  static_cast<unsigned long long>(recolor_cursor_),
+                  recolor_task_->image_raw_time, recolor_task_->source,
+                  recolor_task_->inv_expo_time, recolor_gain_, task_point_count, colored_points,
+                  occluded_points, laserCloudWorldRGBSave->size(),
+                  static_cast<unsigned long long>(recolor_colored_total_),
+                  static_cast<unsigned long long>(recolor_uncolored_total_));
+      if (!global_color_active_ && !self_recolor_active_ && depth_history_window > 0 && !pcl_wait_pub->empty())
+      {
+        depth_history_.push_back(
+            {PointCloudXYZI::Ptr(new PointCloudXYZI(*pcl_wait_pub)), recolor_task_->seg_time});
+      }
+      PointCloudXYZI().swap(*pcl_wait_pub);
+      PointCloudXYZI().swap(*pcl_w_wait_pub);
+      pcl_w_wait_pub_queued_ = false;
+      pcl_w_wait_pub_settled_ = true;
+      recolor_task_ = nullptr;
+      recolor_image_.release();
+      profile_mark("function_exit");
+      return;
+    }
     if (occlusion_color_test && depth_history_window > 0 && !pcl_wait_pub->empty())
     {
       PointCloudXYZI::Ptr history_cloud(new PointCloudXYZI(*pcl_wait_pub));

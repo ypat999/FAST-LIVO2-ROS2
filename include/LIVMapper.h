@@ -26,6 +26,7 @@ which is included as part of this source code package.
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <vikit/camera_loader.h>
+#include "offline_color_map.h"
 
 class LIVMapper
 {
@@ -42,13 +43,14 @@ public:
   void initializeSubscribersAndPublishers(rclcpp::Node::SharedPtr &nh, image_transport::ImageTransport &it_);
   void initializeComponents(rclcpp::Node::SharedPtr &node);
   void initializeFiles();
-  void run(rclcpp::Node::SharedPtr &node);
+  int run(rclcpp::Node::SharedPtr &node);
   void gravityAlignment();
   void handleFirstFrame();
   void stateEstimationAndMapping();
   void handleVIO();
   void handleLIO();
   void savePCD();
+  void runOfflineRecolor();
   void processImu();
   
   bool sync_packages(LidarMeasureGroup &meas);
@@ -57,7 +59,8 @@ public:
   bool prepareLivoVioOnlyMeasure(LidarMeasureGroup &meas, double img_t);
   void prop_imu_once(StatesGroup &imu_prop_state, const double dt, V3D acc_avr, V3D angvel_avr);
   bool interpolateLioColorPose(double t, M3D &Rwi, V3D &Pwi) const;
-  bool selectColorImageByOffset(double base_t, cv::Mat &selected, double &selected_t);
+  bool selectColorImageByOffset(double base_t, cv::Mat &selected, double &selected_t,
+                                double *selected_raw_t = nullptr);
   void imu_prop_callback();
   void transformLidar(const Eigen::Matrix3d rot, const Eigen::Vector3d t, const PointCloudXYZI::Ptr &input_cloud, PointCloudXYZI::Ptr &trans_cloud);
   void pointBodyToWorld(const PointType &pi, PointType &po);
@@ -140,6 +143,7 @@ public:
   cv::Mat vio_pending_img_;
   double vio_pending_time_ = -1.0;
   double vio_pending_img_time_ = -1.0;
+  double vio_pending_img_raw_time_ = -1.0;
   double vio_gap_anchor_time_ = -1.0;
   long lio_executed_total_ = 0;
   long vio_accepted_total_ = 0;
@@ -204,6 +208,7 @@ public:
   struct ColorImageSample
   {
     double t = -1.0;
+    double raw_t = -1.0;
     cv::Mat image;
   };
   std::deque<ColorImageSample> color_image_history_;
@@ -221,6 +226,7 @@ public:
   cv::Mat last_color_image_;
   double last_color_image_time_ = -1.0;
   double last_color_image_actual_time_ = -1.0;
+  double last_color_image_raw_time_ = -1.0;
   M3D color_Rcw_ = M3D::Identity();
   V3D color_Pcw_ = V3D::Zero();
   double color_pose_time_ = -1.0;
@@ -231,6 +237,124 @@ public:
   };
   std::deque<DepthHistoryEntry> depth_history_;
   double depth_history_window = 0.30;
+
+  // Offline map/recolour. The default online path never writes task records.
+  std::string offline_mode = "online";
+  std::string offline_map_dir;
+  std::string offline_source_map_dir_;
+  std::string offline_play_done_file;
+  bool offline_global_occlusion = true;
+  bool offline_only_inferred_raw = false;
+  std::string offline_recolor_mode = "tasks";
+  double offline_global_max_distance = 8.0;
+  double offline_global_color_radius = 12.0;
+  double offline_global_voxel_size = 0.05;
+  double offline_mean_voxel_size = 0.005;
+  bool offline_global_keep_uncolored = true;
+  bool offline_global_dedup_images = true;
+  bool offline_global_export_raw = true;
+  std::string offline_global_fusion = "both";
+  std::string offline_cell_color_stat = "mean";
+  bool photometric_compensation = false;
+  double photometric_min_gain = 0.5;
+  double photometric_max_gain = 2.0;
+  double photometric_reference_inv_expo = 0.0;  // <=0: median of map records
+  std::unique_ptr<fl2_offline::ColorMapWriter> color_map_writer_;
+  uint64_t color_task_id_ = 0;
+  std::ofstream vio_pose_log_;
+  std::vector<fl2_offline::ColorTask> loaded_color_tasks_;
+  struct GlobalMapChunk
+  {
+    int ix = 0, iy = 0, iz = 0;
+    std::vector<fl2_offline::ColorPoint> points;
+  };
+  std::vector<GlobalMapChunk> global_map_chunks_;
+  struct GlobalVoxelChunk
+  {
+    int ix = 0, iy = 0, iz = 0;
+    std::vector<int64_t> keys;
+  };
+  std::vector<GlobalVoxelChunk> global_voxel_chunks_;
+  size_t global_occ_projected_total_ = 0;
+  void buildGlobalOcclusionIndex();
+  struct GlobalMeanCell
+  {
+    float x = 0, y = 0, z = 0;
+    uint32_t observations = 0;
+    double weighted_r = 0, weighted_g = 0, weighted_b = 0, weight_sum = 0;
+    std::array<uint32_t, 7> rgb_samples{};  // packed 0x00RRGGBB, deterministic sample subset
+    // Hybrid (best + consensus) fields, filled only when cell_color_stat=hybrid.
+    // best_rgb holds the packed colour sampled with the owning voxel's best view;
+    // when hybrid_fallback=1 it is replaced by the multi-view mean colour so
+    // the raw export can reuse a single lookup.
+    uint32_t best_rgb = 0;
+    uint32_t best_observations = 0;
+    uint8_t hybrid_fallback = 0;
+  };
+  struct GlobalColorVoxel
+  {
+    float x = 0, y = 0, z = 0;
+    float intensity = 0;
+    int ix = 0, iy = 0, iz = 0;
+    std::vector<int64_t> mean_cells;
+    uint32_t observations = 0;
+    double best_score = -1.0;
+    uint8_t best_r = 0, best_g = 0, best_b = 0;
+    const fl2_offline::ColorTask *best_task = nullptr;
+    double best_gain = 1.0;
+    double weighted_r = 0, weighted_g = 0, weighted_b = 0, weight_sum = 0;
+  };
+  std::unordered_map<int64_t, GlobalColorVoxel> global_color_voxels_;
+  std::unordered_map<int64_t, GlobalMeanCell> global_mean_cells_;
+  std::vector<int64_t> global_frame_voxel_ids_;
+  std::unordered_set<uint64_t> global_skip_task_ids_;
+  double global_voxel_size_ = 0.05;
+  uint64_t global_color_candidates_ = 0;
+  uint64_t global_color_accepted_ = 0;
+  uint64_t global_color_duplicate_images_ = 0;
+  bool global_color_active_ = false;
+  bool self_recolor_active_ = false;
+  void buildGlobalColorVoxels();
+  void selectGlobalVoxelsForFrame(const V3D &camera_center);
+  void accumulateGlobalColor(size_t point_index, const PointTypeRGB &color, double depth,
+                             float u, float v, int image_w, int image_h);
+  void accumulateMeanCellsForVoxel(int64_t voxel_key, const M3D &Rcw, const V3D &Pcw,
+                                   const cv::Mat &image, double gain, const cv::Mat &zmin,
+                                   const cv::Mat &surface_depth, int image_w, int image_h);
+  void computeHybridCellColors();
+  void saveGlobalColorCloud();
+  // Self-view mode: colour each frame's own points with that frame's pose/image,
+  // using the modelled global map only for occlusion, then accumulate into the
+  // 5mm model cells. No cross-view colour reprojection is performed.
+  void accumulateSelfPointColor(const PointTypeRGB &color, const PointTypeRGB &world_point,
+                                double depth, float u, float v, int image_w, int image_h);
+  void saveSelfColorCloud();
+  PointCloudXYZRGB::Ptr self_raw_cloud_;
+  std::deque<size_t> pending_recolor_tasks_;
+  bool recolor_active_ = false;
+  size_t recolor_cursor_ = 0;
+  bool recolor_play_drain_done_ = false;
+  size_t recolor_image_count_ = 0;
+  size_t recolor_missing_image_count_ = 0;
+  double recolor_median_inv_expo_ = 1.0;
+  const fl2_offline::ColorTask *recolor_task_ = nullptr;
+  struct RecolorImage
+  {
+    double raw_time = -1.0;
+    double corrected_time = -1.0;
+    cv::Mat image;
+  };
+  std::deque<RecolorImage> recolor_image_queue_;
+  std::map<double, cv::Mat> recolor_images_by_raw_;
+  double recolor_last_raw_time_ = -1.0;
+  cv::Mat recolor_last_image_;
+  cv::Mat recolor_image_;
+  double recolor_gain_ = 1.0;
+  uint64_t recolor_colored_total_ = 0;
+  uint64_t recolor_uncolored_total_ = 0;
+  void recordColorTask(double raw_image_time, double selected_image_time,
+                       double fallback_image_time = -1.0, bool pose_interpolated = false);
+  bool processNextRecolorTask(bool wait_for_image);
 
   StatesGroup imu_propagate, latest_ekf_state;
 
@@ -291,6 +415,7 @@ public:
   deque<sensor_msgs::msg::Imu::ConstSharedPtr> imu_buffer;
   deque<cv::Mat> img_buffer;
   deque<double> img_time_buffer;
+  deque<double> img_raw_time_buffer;
   vector<pointWithVar> _pv_list;
   vector<double> extrinT;
   vector<double> extrinR;
