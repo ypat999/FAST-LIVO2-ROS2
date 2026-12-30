@@ -11,9 +11,11 @@ which is included as part of this source code package.
 */
 
 #include "LIVMapper.h"
+#include <rclcpp/executors/single_threaded_executor.hpp>
 #include <vikit/camera_loader.h>
 #include <opencv2/imgproc.hpp>
 #include <filesystem>
+#include <thread>
 
 using namespace Sophus;
 
@@ -203,6 +205,7 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
   this->node->declare_parameter<int>("publish.occlusion_edge_radius", 2);
   this->node->declare_parameter<bool>("publish.occlusion_surface_test", true);
   this->node->declare_parameter<double>("publish.occlusion_surface_max_edge_px", 14.0);
+  this->node->declare_parameter<bool>("publish.color_on_vio", true);
   this->node->declare_parameter<double>("publish.color_image_max_age", 0.15);
   this->node->declare_parameter<int>("publish.color_image_frame_offset", 0);
   this->node->declare_parameter<int>("publish.color_image_history_size", 64);
@@ -328,6 +331,7 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
   occlusion_edge_radius = std::max(1, std::min(5, occlusion_edge_radius));
   this->node->get_parameter("publish.occlusion_surface_test", occlusion_surface_test);
   this->node->get_parameter("publish.occlusion_surface_max_edge_px", occlusion_surface_max_edge_px);
+  this->node->get_parameter("publish.color_on_vio", color_on_vio);
   this->node->get_parameter("publish.color_image_max_age", color_image_max_age);
   this->node->get_parameter("publish.color_image_frame_offset", color_image_frame_offset);
   this->node->get_parameter("publish.color_image_history_size", color_image_history_size);
@@ -502,13 +506,18 @@ void LIVMapper::initializeSubscribersAndPublishers(rclcpp::Node::SharedPtr &node
     RCLCPP_INFO(this->node->get_logger(), "[Offline] recolour subscribes only to images; LIO/IMU callbacks disabled");
   }
   else if (p_pre->lidar_type == AVIA || p_pre->lidar_type == MID360) {
-#if defined(USE_LIVOX_ROS_DRIVER2) && defined(USE_LIVOX_INTERFACES)
-    // Both livox msg packages available — use livox_msg_type param to select
-    // Options: "livox_ros_driver2" (default), "livox_interfaces" (legacy driver)
+    // livox_msg_type 也可取 "pointcloud2"：MID360 数据以 sensor_msgs/PointCloud2
+    // 回放时（如 room bag）走 standard_pcl_cbk → mid360_handler 分支。
     std::string livox_msg_type = "livox_ros_driver2";
     this->node->declare_parameter<std::string>("common.livox_msg_type", "livox_ros_driver2");
     this->node->get_parameter("common.livox_msg_type", livox_msg_type);
-
+    if (livox_msg_type == "pointcloud2") {
+      sub_pcl = this->node->create_subscription<sensor_msgs::msg::PointCloud2>(lid_topic, 200000, std::bind(&LIVMapper::standard_pcl_cbk, this, std::placeholders::_1));
+      RCLCPP_INFO(this->node->get_logger(), "Using sensor_msgs::msg::PointCloud2 for '%s'", lid_topic.c_str());
+    } else {
+#if defined(USE_LIVOX_ROS_DRIVER2) && defined(USE_LIVOX_INTERFACES)
+    // Both livox msg packages available — use livox_msg_type param to select
+    // Options: "livox_ros_driver2" (default), "livox_interfaces" (legacy driver)
     if (livox_msg_type == "livox_interfaces") {
       sub_pcl = this->node->create_subscription<livox_interfaces::msg::CustomMsg>(lid_topic, 200000, std::bind(&LIVMapper::livox_interfaces_pcl_cbk, this, std::placeholders::_1));
       RCLCPP_INFO(this->node->get_logger(), "Using livox_interfaces::msg::CustomMsg for '%s'", lid_topic.c_str());
@@ -519,12 +528,44 @@ void LIVMapper::initializeSubscribersAndPublishers(rclcpp::Node::SharedPtr &node
 #else
     sub_pcl = this->node->create_subscription<livox_custom_msg::CustomMsg>(lid_topic, 200000, std::bind(&LIVMapper::livox_pcl_cbk, this, std::placeholders::_1));
 #endif
+    }
   } else {
     sub_pcl = this->node->create_subscription<sensor_msgs::msg::PointCloud2>(lid_topic, 200000, std::bind(&LIVMapper::standard_pcl_cbk, this, std::placeholders::_1));
   }
-  if (offline_mode != "recolor")
-    sub_imu = this->node->create_subscription<sensor_msgs::msg::Imu>(imu_topic, 200000, std::bind(&LIVMapper::imu_cbk, this, std::placeholders::_1));
-  sub_img = this->node->create_subscription<sensor_msgs::msg::Image>(img_topic, 200000, std::bind(&LIVMapper::img_cbk, this, std::placeholders::_1));
+  if (offline_mode != "recolor" && std::getenv("LIVO_NO_AUX_THREAD") == nullptr)
+  {
+    // Dedicated IMU + image intake thread. The mapping loop spends ~100 ms per
+    // LiDAR frame (VIO + map publish) and only drains the executor briefly
+    // between frames, so the 200 Hz IMU and 10 Hz image queues grew faster than
+    // they drained (IMU lag -> jumps/loop-back -> skipped frames; image backlog
+    // eventually starving VIO, seen on hku/rtk/Bright). Both callbacks only fill
+    // mutex-protected buffers (mtx_buffer / mtx_buffer_imu_prop), so servicing
+    // them from a private node spun by its own thread keeps the buffers fed
+    // independently of mapping cost.
+    auto aux_node = std::make_shared<rclcpp::Node>("aux_aux");
+    auto aux_imu_sub = aux_node->create_subscription<sensor_msgs::msg::Imu>(
+        imu_topic, 200000, std::bind(&LIVMapper::imu_cbk, this, std::placeholders::_1));
+    auto aux_img_sub = aux_node->create_subscription<sensor_msgs::msg::Image>(
+        img_topic, 200000, std::bind(&LIVMapper::img_cbk, this, std::placeholders::_1));
+    std::thread([aux_node, aux_imu_sub, aux_img_sub]() {
+      rclcpp::executors::SingleThreadedExecutor exec;
+      exec.add_node(aux_node);
+      exec.spin();
+    }).detach();
+  }
+  else
+  {
+    if (offline_mode != "recolor")
+    {
+      // Legacy single-node intake (LIVO_NO_AUX_THREAD=1): needed for bags whose
+      // 10 Hz images arrive just after the LiDAR scan that contains them; with
+      // instant intake the scan is consumed before its image shows up and every
+      // image is dropped as expired (room).
+      sub_imu = this->node->create_subscription<sensor_msgs::msg::Imu>(
+          imu_topic, 200000, std::bind(&LIVMapper::imu_cbk, this, std::placeholders::_1));
+    }
+    sub_img = this->node->create_subscription<sensor_msgs::msg::Image>(img_topic, 200000, std::bind(&LIVMapper::img_cbk, this, std::placeholders::_1));
+  }
   
   pubLaserCloudFullRes = this->node->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered", 100);
   pubLaserCloudBody = this->node->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered_body", 100);
@@ -622,7 +663,12 @@ void LIVMapper::handleVIO()
   // pcl_w_wait_pub 在每次 VIO 发布后会清空；LIO 与 VIO 解耦后，不能用它
   // 判断是否还有可供投影的雷达点。_pv_list 是最近一次成功 LIO 的点列表，
   // VIO-only（扫描间隙）和连续 VIO 都依赖它。
-  if (_pv_list.empty())
+  if (vio_pv_accum_.empty() && !_pv_list.empty())
+  {
+    // 没有新的 LIO 段（扫描间隙的 VIO-only）：沿用最近一次 LIO 的点
+    vio_pv_accum_ = _pv_list;
+  }
+  if (vio_pv_accum_.empty())
   {
     std::cout << "[ VIO ] No LiDAR points available for projection!!!" << std::endl;
     return;
@@ -696,7 +742,7 @@ void LIVMapper::handleVIO()
   // LIO 点的世界坐标。point_b/point_i 与列表顺序保持不变，供后续 LIO 复用。
   if (LidarMeasures.measures.back().lio_time < LidarMeasures.last_lio_update_time - 1e-6)
   {
-    for (auto &pv : _pv_list)
+    for (auto &pv : vio_pv_accum_)
     {
       const V3D p_imu = extR * pv.point_b + extT;
       pv.point_w = _state.rot_end * p_imu + _state.pos_end;
@@ -713,10 +759,11 @@ void LIVMapper::handleVIO()
                 "[POSEDIAG] ev=vio_before seg=%.6f img=%.6f img_actual=%.6f p=%.9f %.9f %.9f q=%.9f %.9f %.9f %.9f pv=%zu",
                 LidarMeasures.last_lio_update_time, LidarMeasures.measures.back().vio_time,
                 LidarMeasures.measures.back().img_time, _state.pos_end.x(), _state.pos_end.y(),
-                _state.pos_end.z(), qx, qy, qz, qw, _pv_list.size());
+                _state.pos_end.z(), qx, qy, qz, qw, vio_pv_accum_.size());
   }
   // #endregion
-  vio_manager->processFrame(LidarMeasures.measures.back().img, _pv_list, voxelmap_manager->voxel_map_, LidarMeasures.measures.back().vio_time - _first_lidar_time);
+  vio_manager->processFrame(LidarMeasures.measures.back().img, vio_pv_accum_, voxelmap_manager->voxel_map_, LidarMeasures.measures.back().vio_time - _first_lidar_time);
+  vio_pv_accum_consumed_ = true;
   // #region debug-point C:vio-before-after
   if (poseDiagEnabled())
   {
@@ -930,6 +977,15 @@ void LIVMapper::handleLIO()
   voxelmap_manager->UpdateVoxelMap(voxelmap_manager->pv_list_);
   std::cout << "[ LIO ] Update Voxel Map" << std::endl;
   _pv_list = voxelmap_manager->pv_list_;
+  if (img_en)
+  {
+    if (vio_pv_accum_consumed_ || vio_pv_accum_.size() > 100000)
+    {
+      vio_pv_accum_.clear();
+      vio_pv_accum_consumed_ = false;
+    }
+    vio_pv_accum_.insert(vio_pv_accum_.end(), _pv_list.begin(), _pv_list.end());
+  }
   
   double t4 = omp_get_wtime();
 
@@ -1144,13 +1200,22 @@ int LIVMapper::run(rclcpp::Node::SharedPtr &node)
     runOfflineRecolor();
     return 0;
   }
-  rclcpp::Rate rate(5000);
+  // Persistent executor + bounded drain: the free spin_some() built a fresh
+  // executor on every loop turn and only serviced ~1 queued message per
+  // subscription, so at 200 Hz IMU the backlog grew faster than it drained
+  // (seen as IMU lag/jumps and skipped frames). Draining ready work for up to
+  // 2 ms per turn keeps the IMU queue empty without delaying mapping.
+  // Idle pacing uses steady-clock sleep instead of rclcpp::Rate: Rate tracks
+  // system time, and a backwards wall-clock step (seen on WSL2 every ~30 s)
+  // made it sleep for the whole step (~2 s), stalling message intake.
+  auto exec = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
+  exec->add_node(this->node);
   while (rclcpp::ok()) 
   {
-    rclcpp::spin_some(this->node);
+    exec->spin_some(std::chrono::milliseconds(2));
     if (!sync_packages(LidarMeasures)) 
     {
-      rate.sleep();
+      std::this_thread::sleep_for(std::chrono::microseconds(200));
       continue;
     }
     handleFirstFrame();
@@ -2613,14 +2678,25 @@ void LIVMapper::imu_cbk(const sensor_msgs::msg::Imu::ConstSharedPtr &msg_in)
   if (!imu_en) return;
 
   if (last_timestamp_lidar < 0.0) return;
-  RCLCPP_INFO(this->node->get_logger(), "get imu at time: %.6f", stamp2Sec(msg_in->header.stamp));
+  // Per-message IMU logging (RCLCPP_INFO + flushed cout) at 200 Hz dominated the
+  // single-threaded executor and made the IMU queue fall behind playback. Log a
+  // progress sample every 100 messages instead (still enough to track drain).
+  static uint64_t imu_log_cnt = 0;
+  if ((imu_log_cnt++ % 100) == 0)
+    RCLCPP_INFO(this->node->get_logger(), "get imu at time: %.6f", stamp2Sec(msg_in->header.stamp));
   sensor_msgs::msg::Imu::SharedPtr msg(new sensor_msgs::msg::Imu(*msg_in));
   msg->header.stamp = sec2Stamp(stamp2Sec(msg->header.stamp) - imu_time_offset);
   double timestamp = stamp2Sec(msg->header.stamp);
 
+  // Rate-limit this warning: once the IMU queue falls behind by >0.5 s this fires
+  // for every 200 Hz message, and the WARN (formatting + rosout publish) costs
+  // ~0.7 ms per callback, which caps the executor drain rate and turns a small
+  // transient into a runaway backlog.
   if (fabs(last_timestamp_lidar - timestamp) > 0.5 && (!ros_driver_fix_en))
   {
-    RCLCPP_WARN(this->node->get_logger(), "IMU and LiDAR not synced! delta time: %lf .\n", last_timestamp_lidar - timestamp);
+    static uint64_t unsync_log_cnt = 0;
+    if ((unsync_log_cnt++ % 200) == 0)
+      RCLCPP_WARN(this->node->get_logger(), "IMU and LiDAR not synced! delta time: %lf .\n", last_timestamp_lidar - timestamp);
   }
 
   if (ros_driver_fix_en) timestamp += std::round(last_timestamp_lidar - timestamp);
@@ -2645,7 +2721,6 @@ void LIVMapper::imu_cbk(const sensor_msgs::msg::Imu::ConstSharedPtr &msg_in)
   last_timestamp_imu = timestamp;
 
   imu_buffer.push_back(msg);
-  cout<<"got imu: "<<timestamp<<" imu size "<<imu_buffer.size()<<endl;
   mtx_buffer.unlock();
   {
     mtx_buffer_imu_prop.lock();
@@ -2780,6 +2855,14 @@ bool LIVMapper::prepareLivoVioMeasure(LidarMeasureGroup &meas)
 
   if (vio_pending_time_ < meas.last_lio_update_time - 1e-6)
   {
+    if (std::getenv("LIVO_SYNC_DEBUG") != nullptr)
+    {
+      static long dbg_vp = 0;
+      if (++dbg_vp <= 5 || dbg_vp % 200 == 0)
+        RCLCPP_WARN(this->node->get_logger(),
+                    "[SYNC] vio pending expired pending_t=%.6f last_lio_t=%.6f n=%ld",
+                    vio_pending_time_, meas.last_lio_update_time, dbg_vp);
+    }
     ++vio_expired_dropped_;
     vio_pending_img_.release();
     vio_pending_ = false;
@@ -2876,6 +2959,16 @@ bool LIVMapper::prepareLivoLioMeasure(LidarMeasureGroup &meas)
     }
     if (prop_beg >= 0.0 && img_t <= prop_beg + 1e-6)
     {
+      static const bool sync_dbg = std::getenv("LIVO_SYNC_DEBUG") != nullptr;
+      if (sync_dbg)
+      {
+        static long dbg_exp = 0;
+        if (++dbg_exp <= 5 || dbg_exp % 200 == 0)
+          RCLCPP_WARN(this->node->get_logger(),
+                      "[SYNC] expire img=%.6f prop=%.6f scan=[%.6f,%.6f] remain=%zu n=%ld",
+                      img_t, prop_beg, cur_scan_header_, cur_scan_end_,
+                      img_time_buffer.size(), dbg_exp);
+      }
       img_buffer.pop_front();
       img_time_buffer.pop_front();
   if (!img_raw_time_buffer.empty()) img_raw_time_buffer.pop_front();
@@ -2913,6 +3006,21 @@ bool LIVMapper::prepareLivoLioMeasure(LidarMeasureGroup &meas)
 
   if (!scan_active_)
   {
+    if (img_en && !vio_isolated_ && img_time_buffer.empty())
+    {
+      // 整帧 PointCloud2（一帧一条消息）与同戳图像在 bag 中相邻录制时，图像可能
+      // 比扫描消息晚几毫秒到达。若立刻按无图处理，整帧会推进到帧尾，随后图像
+      // 因 img_t <= prop_beg 全部过期，VIO 永久停摆。这里短暂等待同戳图像。
+      const double now_wall = std::chrono::duration<double>(
+          std::chrono::steady_clock::now().time_since_epoch()).count();
+      if (scan_wait_img_wall_ < 0.0)
+      {
+        scan_wait_img_wall_ = now_wall;
+        return false;
+      }
+      if (now_wall - scan_wait_img_wall_ < 0.3) return false;
+    }
+    scan_wait_img_wall_ = -1.0;
     cur_scan_cloud_ = lid_raw_data_buffer.front();
     cur_scan_header_ = lid_header_time_buffer.front();
     lid_raw_data_buffer.pop_front();
@@ -2955,6 +3063,21 @@ bool LIVMapper::prepareLivoLioMeasure(LidarMeasureGroup &meas)
     }
   }
 
+  if (std::getenv("LIVO_SYNC_DEBUG") != nullptr)
+  {
+    static long dbg_bnd = 0;
+    if (++dbg_bnd <= 8 || dbg_bnd % 100 == 0)
+    {
+      const double ft = img_time_buffer.empty() ? -1.0 : img_time_buffer.front() + exposure_time_init + rs_bulk_shift;
+      RCLCPP_WARN(this->node->get_logger(),
+                  "[SYNC] bnd has=%d img_front=%.6f prop=%.6f scan=[%.6f,%.6f] next=%zu/%zu init=%d pv=%zu imubuf=%zu imutail=%.6f n=%ld",
+                  has_image_boundary ? 1 : 0, ft, prop_beg, cur_scan_header_, cur_scan_end_,
+                  cur_scan_next_, cur_scan_cloud_->size(), p_imu->imu_need_init ? 1 : 0,
+                  _pv_list.size(), imu_buffer.size(),
+                  imu_buffer.empty() ? -1.0 : stamp2Sec(imu_buffer.back()->header.stamp), dbg_bnd);
+    }
+  }
+
   // cur_scan_next_ 是唯一的消费位置；不要按 prop_beg 再跳过同时间戳点，
   // 否则帧头/图像边界上的点可能被误删或重复加入。
   if (cur_scan_next_ >= cur_scan_cloud_->size())
@@ -2992,6 +3115,15 @@ bool LIVMapper::prepareLivoLioMeasure(LidarMeasureGroup &meas)
   {
     if (imu_buffer.empty() || stamp2Sec(imu_buffer.back()->header.stamp) < boundary - 1e-6)
     {
+      if (std::getenv("LIVO_SYNC_DEBUG") != nullptr)
+      {
+        static long dbg_imu = 0;
+        if (++dbg_imu <= 5 || dbg_imu % 200 == 0)
+          RCLCPP_WARN(this->node->get_logger(),
+                      "[SYNC] imu not covering boundary=%.6f imutail=%.6f ibuf=%zu n=%ld",
+                      boundary, imu_buffer.empty() ? -1.0 : stamp2Sec(imu_buffer.back()->header.stamp),
+                      imu_buffer.size(), dbg_imu);
+      }
       return false;
     }
   }
@@ -3232,7 +3364,16 @@ void LIVMapper::publish_img_rgb(const image_transport::Publisher &pubImage, VIOM
 // Provide output format for LiDAR-visual BA
 void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr &pubLaserCloudFullRes, VIOManagerPtr vio_manager)
 {
-  if (pcl_w_wait_pub->empty()) return;
+  static const bool save_diag = std::getenv("LIVO_SAVE_DIAG") != nullptr;
+  static long diag_calls = 0, diag_empty = 0, diag_lio_new = 0, diag_lio_app = 0,
+              diag_lio_drop = 0, diag_drop_pts = 0, diag_settle = 0, diag_settle_pts = 0,
+              diag_queued_pts = 0, diag_visible_pts = 0;
+  if (save_diag) ++diag_calls;
+  if (pcl_w_wait_pub->empty())
+  {
+    if (save_diag) ++diag_empty;
+    return;
+  }
   PointCloudXYZRGB::Ptr laserCloudWorldRGB(new PointCloudXYZRGB());
   PointCloudXYZRGB::Ptr laserCloudWorldRGBSave(new PointCloudXYZRGB());
   static int pub_num = 1;
@@ -3263,10 +3404,27 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
   // 每段只结算一次；后续 VIO-only 不会重复保存同一段。
   if (LidarMeasures.lio_vio_flg == LIO)
   {
-    if (!pcl_w_wait_pub_queued_)
+    if (color_on_vio && !pcl_wait_pub->empty())
+    {
+      // 上一 LIO 段尚未着色：追加，等紧随的 VIO 帧用视觉优化位姿统一着色。
+      *pcl_wait_pub += *pcl_w_wait_pub;
+      if (save_diag) ++diag_lio_app;
+    }
+    else if (!pcl_w_wait_pub_queued_)
     {
       *pcl_wait_pub = *pcl_w_wait_pub;
       pcl_w_wait_pub_queued_ = true;
+      if (save_diag) ++diag_lio_new;
+    }
+    else if (save_diag)
+    {
+      ++diag_lio_drop;
+      diag_drop_pts += pcl_w_wait_pub->size();
+    }
+    if (color_on_vio)
+    {
+      pcl_w_wait_pub_queued_ = true;
+      pcl_w_wait_pub_settled_ = false;
     }
   }
   else if (LidarMeasures.lio_vio_flg == VIO && !pcl_w_wait_pub_settled_)
@@ -3278,7 +3436,7 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
     }
   }
 
-  if ((LidarMeasures.lio_vio_flg == LIO && !vio_pending_) ||
+  if ((LidarMeasures.lio_vio_flg == LIO && !vio_pending_ && !color_on_vio) ||
       (LidarMeasures.lio_vio_flg == VIO && !pcl_w_wait_pub_settled_))
   {
     if (!pcl_w_wait_pub_queued_)
@@ -3292,6 +3450,7 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
       pub_num = 1;
       projection_run = true;
       size_t size = pcl_wait_pub->points.size();
+      if (save_diag) diag_queued_pts += size;
       size_t valid_projection_points = 0;
       laserCloudWorldRGB->reserve(size);
       laserCloudWorldRGBSave->reserve(size);
@@ -3959,6 +4118,7 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
                            high_intensity_points, occluded_points, edge_occluded_points,
                            surface_occluded_points,
                            laserCloudWorldRGB->size(), laserCloudWorldRGBSave->size());
+      if (save_diag) { diag_visible_pts += valid_projection_points; }
     }
   }
 
@@ -3999,6 +4159,7 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
         if (slam_mode_ == LIVO)
         {
           *pcl_wait_save += *laserCloudWorldRGBSave;
+          if (save_diag) { ++diag_settle; diag_settle_pts += laserCloudWorldRGBSave->size(); }
         }
         else
         {
@@ -4141,6 +4302,13 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
     pcl_w_wait_pub_settled_ = true;
   }
   if(LidarMeasures.lio_vio_flg == VIO || projection_run) PointCloudXYZI().swap(*pcl_w_wait_pub);
+  if (save_diag && diag_calls % 50 == 0)
+  {
+    RCLCPP_INFO(this->node->get_logger(),
+                "[SaveDiag] calls=%ld empty=%ld lio_new=%ld lio_app=%ld lio_drop=%ld drop_pts=%ld settle=%ld settle_pts=%ld queued_pts=%ld visible_pts=%ld",
+                diag_calls, diag_empty, diag_lio_new, diag_lio_app, diag_lio_drop,
+                diag_drop_pts, diag_settle, diag_settle_pts, diag_queued_pts, diag_visible_pts);
+  }
   profile_mark("function_exit");
 }
 

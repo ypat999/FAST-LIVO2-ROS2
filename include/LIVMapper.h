@@ -162,6 +162,9 @@ public:
   double last_consumed_imu_t_ = -1.0;
   double last_real_lidar_header_ = -1.0;
   bool cur_scan_first_segment_ = false;
+  // 整帧 PointCloud2 扫描到达时，同时间戳图像可能晚几毫秒进入缓冲；记录等待起点
+  // （steady_clock 秒），超时后不再等待直接按无图处理。
+  double scan_wait_img_wall_ = -1.0;
 
   int pub_scan_num = 1;
   // Keep every queued world point in the RGB save cloud. Points without a valid
@@ -195,6 +198,8 @@ public:
   int occlusion_edge_radius = 2;
   bool occlusion_surface_test = true;
   double occlusion_surface_max_edge_px = 14.0;
+  // 追平上游着色：LIO 段不在本段立即着色，累积到下一 VIO 帧用视觉优化位姿着色。
+  bool color_on_vio = true;
   // Reuse the nearest already-processed image for the adjacent LIO segment,
   // but always project that segment with its own LIO-end pose.
   double color_image_max_age = 0.15;
@@ -417,6 +422,13 @@ public:
   deque<double> img_time_buffer;
   deque<double> img_raw_time_buffer;
   vector<pointWithVar> _pv_list;
+  // 自上次 VIO 以来累积的 LIO 点（用于 VIO 光度约束）。
+  // 每个图像时刻的 LIO 段只覆盖该扫描内图像时刻之前的少量点，
+  // 直接使用 _pv_list 会让 VIO 退化为几十个点的弱约束；按窗口累积后
+  // 与上游“按图像时刻切窗”的 VIO 点集一致（约 100ms 的全部点）。
+  vector<pointWithVar> vio_pv_accum_;
+  // true 表示 vio_pv_accum_ 已被一次 VIO 消费；下一次 LIO 追加前先清空。
+  bool vio_pv_accum_consumed_ = true;
   vector<double> extrinT;
   vector<double> extrinR;
   vector<double> cameraextrinT;
